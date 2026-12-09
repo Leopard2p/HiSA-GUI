@@ -1,0 +1,31 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  v2312                                 |
+|   \\  /    A nd           | Web:      www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      forceCoeffs;
+}
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+type            forceCoeffs;
+libs            ("libforces.so");
+writeControl    timeStep;
+writeInterval   1;
+
+patches         (wing);
+rho             rhoInf;
+rhoInf          1.0975;
+CofR            (0.25 0 0);
+liftDir         (-0.05338 0 0.99857);
+dragDir         (0.99857 0 0.05338);
+pitchAxis       (0 1 0);
+magUInf         269.04;
+lRef            0.64607;
+Aref            0.7532;

@@ -1,0 +1,26 @@
+#!/bin/bash
+set -e
+set -o pipefail
+cd "${0%/*}/simulation"
+
+N_PROCS=__N_PROCS__
+
+echo "=== 1. blockMesh 実行 ==="
+blockMesh | tee log.blockMesh
+
+echo "=== 2. surfaceFeatureExtract 実行 ==="
+surfaceFeatureExtract | tee log.surfaceFeatureExtract
+
+if [ "$N_PROCS" -gt 1 ]; then
+    echo "=== 3. 並列メッシュ生成 (${N_PROCS} コア) ==="
+    decomposePar -force | tee log.decomposePar
+    mpirun --oversubscribe -np "$N_PROCS" snappyHexMesh -parallel -overwrite | tee log.snappyHexMesh
+    reconstructParMesh -constant | tee log.reconstructParMesh
+    rm -rf processor*
+else
+    echo "=== 3. 単一コアメッシュ生成 ==="
+    snappyHexMesh -overwrite | tee log.snappyHexMesh
+fi
+
+echo "=== 4. checkMesh 実行 ==="
+checkMesh | tee log.checkMesh

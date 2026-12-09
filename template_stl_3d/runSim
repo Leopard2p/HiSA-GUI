@@ -1,0 +1,21 @@
+#!/bin/bash
+set -e
+set -o pipefail
+cd "${0%/*}/simulation"
+
+N_PROCS=__N_PROCS__
+
+echo "=== 初期条件ファイルの準備 ==="
+rm -rf 0
+cp -r 0.org 0
+
+if [ "$N_PROCS" -gt 1 ]; then
+    echo "=== hisa 並列ソルバー実行 (${N_PROCS} コア) ==="
+    decomposePar -force | tee log.decomposeParSim
+    mpirun --oversubscribe -np "$N_PROCS" hisa -parallel | tee log.hisa
+    reconstructPar -latestTime | tee log.reconstructPar
+    rm -rf processor*
+else
+    echo "=== hisa 単一コアソルバー実行 ==="
+    hisa | tee log.hisa
+fi

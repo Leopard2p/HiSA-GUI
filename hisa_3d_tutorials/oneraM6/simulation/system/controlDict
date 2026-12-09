@@ -1,0 +1,79 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+|                                                                             |
+|    HiSA: High Speed Aerodynamic solver                                      |
+|    Copyright (C) 2014-2017 Johan Heyns - CSIR, South Africa                 |
+|    Copyright (C) 2014-2017 Oliver Oxtoby - CSIR, South Africa               |
+|                                                                             |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    version         2.0;
+    format          ascii;
+    class           dictionary;
+    location        "system";
+    object          controlDict;
+}
+
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+
+application       hisa;
+
+startFrom         startTime;
+
+startTime         0;
+
+stopAt            endTime;
+
+endTime           2000;
+
+deltaT            1;
+
+writeControl      timeStep;
+
+writeInterval     50;
+
+purgeWrite        4;
+
+writeFormat       ascii;
+
+writePrecision    6;
+
+writeCompression  off;
+
+timeFormat        general;
+
+timePrecision     6;
+
+graphFormat       raw;
+
+runTimeModifiable yes;
+
+
+// ************************************************************************* //
+
+
+functions
+{
+    forceCoeffs
+    {
+        type            forceCoeffs;
+        libs            ("libforces.so");
+        writeControl    timeStep;
+        writeInterval   1;
+        patches         (wing);
+        rho             rhoInf;
+        rhoInf          1.0975;
+        CofR            (0.25 0 0);
+        liftDir         (-0.05338 0 0.99857);
+        dragDir         (0.99857 0 0.05338);
+        pitchAxis       (0 1 0);
+        magUInf         269.04;
+        lRef            0.64607;
+        Aref            0.7532;
+    }
+}
+
+functions
+{
+    #include "forceCoeffs"
+}
