@@ -21,6 +21,11 @@ internalField   uniform 0;
 
 boundaryField
 {
+    farfield
+    {
+        type            calculated;
+        value           uniform 0;
+    }
     "(inlet_1|outlet_2)"
     {
         type            calculated;

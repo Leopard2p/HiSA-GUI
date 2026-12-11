@@ -28,13 +28,13 @@ boundaryField
         type            characteristicWallTemperature;
         value           $internalField;
     }
-    "(farfield)"
+    farfield
     {
         type            characteristicFarfieldTemperature;
         #include        "include/freestreamConditions"
         value           $internalField;
     }
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           $internalField;

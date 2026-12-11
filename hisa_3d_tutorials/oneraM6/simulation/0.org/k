@@ -26,14 +26,14 @@ boundaryField
         value           uniform 1e-11;
     }
 
-    "(farfield)"
+    farfield
     {
         type            turbulentIntensityKineticEnergyInlet;
         intensity       0.01; // 1% turbulence intensity
         value           $internalField;
     }
 
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           uniform 0;

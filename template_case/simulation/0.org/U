@@ -22,6 +22,11 @@ internalField   uniform $U;
 
 boundaryField
 {
+    farfield
+    {
+        type            freestreamVelocity;
+        freestreamValue $internalField;
+    }
     "(inlet_1|outlet_2)"
     {
         type            characteristicFarfieldVelocity;

@@ -1,3 +1,5 @@
+import os
+import signal
 from datetime import datetime
 import time
 import math
@@ -312,11 +314,74 @@ def analyze_and_prepare_stl(
     return {"params": mesh_params, "info": info}
 
 
-def run_shell_script(work_dir: Path, script_name: str, log_callback=None):
-    """指定されたシェルスクリプトを実行し、時刻・経過時間付きでログをストリーミングする"""
+PID_FILE = Path(__file__).resolve().parent / ".active_cfd_pid.json"
+
+def save_active_process(pgid: int, work_dir: Path, script_name: str, mode: str = "foreground"):
+    import json
+    PID_FILE.write_text(
+        json.dumps({"pgid": pgid, "work_dir": str(work_dir), "script": script_name, "mode": mode}),
+        encoding="utf-8",
+    )
+
+def clear_active_process():
+    if PID_FILE.exists():
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+
+def get_active_process() -> dict | None:
+    import json
+    if not PID_FILE.exists():
+        return None
+    try:
+        data = json.loads(PID_FILE.read_text(encoding="utf-8"))
+        pgid = int(data["pgid"])
+        os.killpg(pgid, 0)
+        return data
+    except Exception:
+        clear_active_process()
+        return None
+
+def stop_active_process() -> tuple[bool, str]:
+    data = get_active_process()
+    if not data:
+        return False, "現在実行中のCFDプロセスは見つかりませんでした。"
+    pgid = int(data["pgid"])
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+        time.sleep(1.0)
+        try:
+            os.killpg(pgid, 0)
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    except ProcessLookupError:
+        pass
+    finally:
+        clear_active_process()
+    return True, f"実行中の解析プロセス (PGID: {pgid}) を安全に停止しました。"
+
+def run_shell_script(work_dir: Path, script_name: str, log_callback=None, detach: bool = False):
+    """指定されたシェルスクリプトを実行し、時刻・経過時間付きでログをストリーミングまたはバックグラウンド起動する"""
     script_path = work_dir / script_name
     if not script_path.exists():
         raise FileNotFoundError(f"実行スクリプトが見つかりません: {script_path}")
+
+    if detach:
+        bg_log = work_dir / "simulation/log.gui_bg"
+        bg_log.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = open(bg_log, "w", encoding="utf-8")
+        process = subprocess.Popen(
+            ["bash", script_name],
+            cwd=str(work_dir),
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+        save_active_process(process.pid, work_dir, script_name, mode="background")
+        return
 
     start_ts = time.time()
     current_stage = "初期化"
@@ -328,7 +393,9 @@ def run_shell_script(work_dir: Path, script_name: str, log_callback=None):
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        start_new_session=True,
     )
+    save_active_process(process.pid, work_dir, script_name, mode="foreground")
 
     assert process.stdout is not None
     for line in process.stdout:
@@ -355,6 +422,55 @@ def run_shell_script(work_dir: Path, script_name: str, log_callback=None):
         )
 
 
+
+def update_force_coeffs_in_casedir(work_dir: Path, params: dict, stl_bbox_m=None, stl_min_m=None, ref_mode="frontal", custom_aref=None, custom_lref=None, log_callback=None):
+    import json, math, struct
+    ref_file = work_dir / ".stl_aero_ref.json"
+    if stl_bbox_m is not None:
+        ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m or (0,0,0))}), encoding="utf-8")
+    elif ref_file.exists():
+        d = json.loads(ref_file.read_text(encoding="utf-8"))
+        stl_bbox_m, stl_min_m = tuple(d["bbox_m"]), tuple(d.get("min_m", [0,0,0]))
+    else:
+        stls = list((work_dir / "simulation/constant/triSurface").glob("*.stl"))
+        if stls:
+            raw = stls[0].read_bytes()
+            xs, ys, zs = [], [], []
+            if len(raw) >= 84 and 84 + struct.unpack("<I", raw[80:84])[0] * 50 == len(raw):
+                n = struct.unpack("<I", raw[80:84])[0]
+                for i in range(n):
+                    v = struct.unpack("<12fH", raw[84+i*50:134+i*50])
+                    xs.extend((v[3],v[6],v[9])); ys.extend((v[4],v[7],v[10])); zs.extend((v[5],v[8],v[11]))
+            else:
+                for ln in raw.decode("utf-8", "ignore").splitlines():
+                    if ln.strip().startswith("vertex "):
+                        p = ln.split()
+                        if len(p) >= 4: xs.append(float(p[1])); ys.append(float(p[2])); zs.append(float(p[3]))
+            if xs:
+                stl_min_m = (min(xs), min(ys), min(zs))
+                stl_bbox_m = (max(xs)-stl_min_m[0], max(ys)-stl_min_m[1], max(zs)-stl_min_m[2])
+                ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m)}), encoding="utf-8")
+
+    cdict = work_dir / "simulation/system/controlDict"
+    if not cdict.exists(): return
+    rho_inf = float(params.get("PRESSURE", 101325.0)) / (287.058 * max(1.0, float(params.get("TEMPERATURE", 300.0))))
+    mag_u = math.hypot(float(params.get("UX", 100.0)), float(params.get("UY", 0.0)))
+    l_ref = custom_lref if (custom_lref and custom_lref > 0) else (max(1e-6, stl_bbox_m[0]) if stl_bbox_m else 1.0)
+    if custom_aref and custom_aref > 0: a_ref = custom_aref
+    elif stl_bbox_m:
+        dx, dy, dz = stl_bbox_m
+        a_ref = max(1e-8, dx * dz) if ref_mode == "planform" else max(1e-8, math.pi * (0.5 * max(dy, dz)) ** 2)
+    else: a_ref = 1.0
+    txt = cdict.read_text(encoding="utf-8")
+    for k, v in [("rhoInf", rho_inf), ("magUInf", mag_u), ("lRef", l_ref), ("Aref", a_ref)]:
+        txt = re.sub(rf"({k}\s+)[0-9.eE+-]+;", f"\\g<1>{v:.6g};", txt)
+    if stl_bbox_m and stl_min_m:
+        c = [stl_min_m[i] + 0.5 * stl_bbox_m[i] for i in range(3)]
+        txt = re.sub(r"(CofR\s+)\([^)]+\);", f"\\g<1>({c[0]:.6g} {c[1]:.6g} {c[2]:.6g});", txt)
+    cdict.write_text(txt, encoding="utf-8")
+    if log_callback:
+        log_callback(f"[空力基準値] rhoInf={rho_inf:.4f} kg/m3 | U={mag_u:.2f} m/s | lRef={l_ref:.4f} m | Aref={a_ref:.6f} m2")
+
 def execute_workflow(
     template_dir: str,
     work_dir: str,
@@ -363,10 +479,17 @@ def execute_workflow(
     script_name: str = "./runSim",
     reuse_existing_dir: bool = False,
     stl_config: dict | None = None,
+    detach: bool = False,
+    aero_ref_config: dict | None = None,
+    require_new_dir: bool = False,
 ):
     """テンプレート複製・プレースホルダ置換・OpenFOAMスクリプト実行を統合管理する"""
     src = Path(template_dir).resolve()
     dst = Path(work_dir).resolve()
+    if require_new_dir and dst.exists() and any(dst.iterdir()):
+        raise FileExistsError(
+            f"出力フォルダ '{dst.name}' は既に存在します。過去データの誤参照を防ぐため、新しいケースフォルダ名を指定してください。"
+        )
 
     if not reuse_existing_dir:
         if dst.exists():
@@ -407,7 +530,19 @@ def execute_workflow(
             )
 
     replace_placeholders_in_dir(dst, merged_params)
-    run_shell_script(dst, script_name=script_name, log_callback=log_callback)
+    if "END_TIME" in merged_params:
+        cdict = dst / "simulation/system/controlDict"
+        if cdict.exists():
+            ctxt = cdict.read_text(encoding="utf-8")
+            ctxt = re.sub(r"(endTime\s+)[0-9.eE+-]+;", f"\\g<1>{merged_params['END_TIME']};", ctxt)
+            cdict.write_text(ctxt, encoding="utf-8")
+    rc = aero_ref_config or {}
+    update_force_coeffs_in_casedir(dst, merged_params, stl_summary.get("bbox_m") if stl_summary else None, stl_summary.get("min_m") if stl_summary else None, rc.get("ref_mode", "frontal"), rc.get("custom_aref"), rc.get("custom_lref"), log_callback)
+    try:
+        run_shell_script(dst, script_name=script_name, log_callback=log_callback, detach=detach)
+    finally:
+        if not detach:
+            clear_active_process()
     return stl_summary
 
 

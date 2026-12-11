@@ -27,13 +27,13 @@ boundaryField
         value           uniform 0;
     }
 
-    "(farfield)"
+    farfield
     {
         type            calculated;
         value           uniform 0;
     }
 
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           uniform 0;

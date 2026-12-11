@@ -27,14 +27,14 @@ boundaryField
         value           uniform 0;
     }
 
-    "(farfield)"
+    farfield
     {
         type            inletOutlet;
         value           $internalField;
         inletValue      $internalField;
     }
 
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           uniform 0;

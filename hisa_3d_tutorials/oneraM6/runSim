@@ -18,7 +18,7 @@ ln -s ../../../$MESH/constant/polyMesh/owner     .
 ln -s ../../../$MESH/constant/polyMesh/points    .
 cd ../..
 
-rm -rf 0
+rm -rf 0 processor* log.decomposePar log.hisa log.reconstructPar
 cp -r 0.org 0
 
 # Parallel ............................

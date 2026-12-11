@@ -21,6 +21,11 @@ internalField   uniform 1.4e-4;
 
 boundaryField
 {
+    farfield
+    {
+        type            freestream;
+        freestreamValue $internalField;
+    }
     wall_4
     {
         type            boundaryCorrectedFixedValue;

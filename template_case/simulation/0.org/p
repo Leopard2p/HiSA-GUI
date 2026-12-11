@@ -22,6 +22,11 @@ internalField   uniform $p;
 
 boundaryField
 {
+    farfield
+    {
+        type            freestreamPressure;
+        freestreamValue $internalField;
+    }
     "(inlet_1|outlet_2)"
     {
         type            characteristicFarfieldPressure;

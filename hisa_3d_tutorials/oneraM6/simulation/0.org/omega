@@ -26,14 +26,14 @@ boundaryField
         value           uniform 1e8;
     }
 
-    "(farfield)"
+    farfield
     {
         type            turbulentMixingLengthFrequencyInlet; // Uses zeroGradient for outflow
         mixingLength    1.0e-5;
         value           $internalField;
     }
 
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           uniform 0;

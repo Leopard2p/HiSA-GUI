@@ -29,14 +29,14 @@ boundaryField
         value           uniform (0 0 0);
     }
 
-    "(farfield)"
+    farfield
     {
         type            characteristicFarfieldVelocity;
         #include        "include/freestreamConditions"
         value           uniform (0 0 0);
     }
 
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           uniform (0 0 0);

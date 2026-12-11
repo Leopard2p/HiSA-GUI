@@ -1,3 +1,4 @@
+from run_openfoam import get_active_process, stop_active_process
 import io
 import math
 import os
@@ -13,6 +14,15 @@ import plotly.graph_objects as go
 import streamlit as st
 from stl import mesh as stl_mesh
 from run_openfoam import execute_workflow, extract_total_cells
+
+
+def get_next_available_case_name(base_prefix: str) -> str:
+    idx = 1
+    while True:
+        cand = f"{base_prefix}_{idx:02d}"
+        if not Path(f"./{cand}").exists():
+            return cand
+        idx += 1
 
 st.set_page_config(page_title="HiSA 空力解析 GUI (2D / 3D STL)", layout="wide")
 
@@ -268,13 +278,29 @@ with st.sidebar:
 
     st.divider()
     st.header("2. ケース管理")
+    aero_ref_cfg = None
     if is_3d_stl:
+        aero_ref_label = st.selectbox('基準面積 Aref の算出方式', ['自動: 最大断面積 π(D/2)² (ロケット標準)', '自動: 平面投影面積 ΔX × ΔZ (翼用)', '手動入力する'])
+        if aero_ref_label == '手動入力する':
+            c1, c2 = st.columns(2)
+            custom_aref = c1.number_input('基準面積 Aref [m²]', min_value=1e-6, value=0.01, format='%.6f')
+            custom_lref = c2.number_input('基準長 lRef [m]', min_value=1e-4, value=1.0, format='%.4f')
+            aero_ref_cfg = {'ref_mode': 'manual', 'custom_aref': custom_aref, 'custom_lref': custom_lref}
+        else:
+            aero_ref_cfg = {'ref_mode': 'planform' if '平面投影面積' in aero_ref_label else 'frontal', 'custom_aref': None, 'custom_lref': None}
         default_case = "run_case_stl_01"
     elif is_onera:
         default_case = "run_case_onera_01"
     else:
         default_case = "run_case_gui_01"
-    case_name = st.text_input("出力フォルダ名", value=default_case)
+    case_name = st.text_input("出力フォルダ名", value=st.session_state.pop("auto_case_name", default_case))
+    prefix_guess = "run_case_onera" if is_onera else ("run_case_stl" if is_3d_stl else "run_case")
+    if st.button("➕ 未使用の連番フォルダ名を自動セット", use_container_width=True):
+        st.session_state["auto_case_name"] = get_next_available_case_name(prefix_guess)
+        st.rerun()
+    case_dir_exists = Path(f"./{case_name}").exists() and any(Path(f"./{case_name}").iterdir())
+    if case_dir_exists:
+        st.warning(f"⚠️ `{case_name}` には既存データがあります。新規メッシュ生成・新規解析を行う場合は、新しいフォルダ名を作成してください（既存の Step 2 再計算のみ実行可能です）。")
     sim_dir = Path(f"./{case_name}/simulation")
 
     st.divider()
@@ -284,7 +310,7 @@ with st.sidebar:
     run_btn = False
 
     if is_3d_stl or is_onera:
-        mesh_btn = st.button("Step 1: メッシュのみ生成", use_container_width=True)
+        mesh_btn = st.button("Step 1: メッシュのみ生成", use_container_width=True, disabled=case_dir_exists)
         mesh_check_dir = (Path(f"./{case_name}/mesh") if is_onera else sim_dir)
         has_mesh = (mesh_check_dir / "constant/polyMesh/points").exists()
         if has_mesh:
@@ -297,10 +323,32 @@ with st.sidebar:
             disabled=not has_mesh,
             use_container_width=True,
         )
+        bg_run_btn = st.button(
+            "🚀 バックグラウンド実行 (GUIを閉じてOK)",
+            disabled=not has_mesh,
+            use_container_width=True,
+            help="ブラウザやStreamlitを終了しても計算が継続します。メモリ節約時に最適です。",
+        )
         if not has_mesh:
             st.caption("※先に Step 1 でメッシュを生成してください。")
     else:
         run_btn = st.button("解析を実行する (メッシュ+HiSA)", type="primary", use_container_width=True)
+        bg_run_btn = st.button(
+            "🚀 バックグラウンド実行 (GUIを閉じてOK)",
+            use_container_width=True,
+            help="ブラウザやStreamlitを終了しても計算が継続します。",
+        )
+
+    active_proc = get_active_process()
+    if active_proc is not None:
+        st.warning(f"バックグラウンド実行中 (PGID: {active_proc['pgid']})")
+        if st.button("⏹️ 実行中の解析を中断する", type="secondary", use_container_width=True):
+            ok, msg = stop_active_process()
+            if ok:
+                st.success(msg)
+            else:
+                st.info(msg)
+            st.rerun()
 
     sidebar_progress_area = st.empty()
 
@@ -343,6 +391,13 @@ with tab_mesh:
         with col_m1:
             st.subheader("3D STLファイル入力")
             uploaded_stl = st.file_uploader("解析対象のSTLファイル (.stl)", type=["stl"])
+            if uploaded_stl is not None:
+                _stl_sig = f"{uploaded_stl.name}_{uploaded_stl.size}"
+                if st.session_state.get("last_uploaded_stl_sig") != _stl_sig:
+                    st.session_state["last_uploaded_stl_sig"] = _stl_sig
+                    if Path(f"./{case_name}").exists():
+                        st.session_state["auto_case_name"] = get_next_available_case_name("run_case_stl")
+                        st.rerun()
             stl_unit = st.selectbox("STLの単位系", ["m (メートル)", "mm (ミリメートル)"])
             stl_rot_label = st.selectbox(
                 "元STLのノーズ(先端)の向き → 自動で上流(-X)へ向けます",
@@ -460,8 +515,19 @@ with tab_physics:
 
 # --- タブ3：計算モニタ・結果可視化 ---
 with tab_monitor:
-    status_area = st.empty()
+    col_top1, col_top2 = st.columns([3, 1])
+    with col_top1:
+        status_area = st.empty()
+    with col_top2:
+        if st.button("⏹️ 解析を中断する (Stop)", use_container_width=True, key="tab_stop_btn"):
+            ok, msg = stop_active_process()
+            if ok:
+                status_area.warning(msg)
+            else:
+                status_area.info(msg)
     monitor_progress_area = st.empty()
+    if get_active_process() is not None and not (run_btn or mesh_btn):
+        status_area.info("⏳ バックグラウンドで解析が実行中です。ブラウザを閉じても計算は継続します（「リソース表示を更新」または F5 で最新ログを再読込）。")
 
     col_g1, col_g2 = st.columns(2)
     with col_g1:
@@ -529,6 +595,8 @@ if is_3d_stl:
     })
 
 
+
+
 def prepare_onera_params(work_dir: Path, params: dict):
     """ONERA M6 チュートリアルに気流条件・終了ステップ・並列数を書き込む"""
     sim = work_dir / "simulation"
@@ -566,7 +634,7 @@ if mesh_btn and is_onera:
             params=common_params,
             log_callback=stream_onera_mesh,
             script_name="./setupMesh",
-            reuse_existing_dir=False,
+            reuse_existing_dir=False, require_new_dir=True,
             stl_config=None,
         )
         side_bar.progress(1.0, text="メッシュ生成完了 (100%)")
@@ -632,8 +700,8 @@ if mesh_btn and is_3d_stl:
                 params=common_params,
                 log_callback=stream_mesh_log,
                 script_name="./runMesh",
-                reuse_existing_dir=False,
-                stl_config=stl_cfg,
+                reuse_existing_dir=False, require_new_dir=True,
+                stl_config=stl_cfg, aero_ref_config=aero_ref_cfg,
             )
             update_mesh_progress(1.0, "メッシュ生成完了")
             status_area.success("3Dメッシュの生成が完了しました！左サイドバーから ParaView で確認するか、Step 2 で解析を実行してください。")
@@ -642,6 +710,27 @@ if mesh_btn and is_3d_stl:
             side_bar.progress(1.0, text="エラー停止")
             mon_bar.progress(1.0, text="エラー停止")
             status_area.error(f"❌ メッシュ生成エラー — {e}")
+
+if bg_run_btn:
+    tpl_dir = "./hisa_3d_tutorials/oneraM6" if is_onera else ("./template_stl_3d" if is_3d_stl else "./template_case")
+    try:
+        execute_workflow(
+            template_dir=tpl_dir,
+            work_dir=f"./{case_name}",
+            params=common_params,
+            log_callback=None,
+            script_name="./runSim",
+            reuse_existing_dir=(is_3d_stl or is_onera),
+            stl_config=None,
+            detach=True, aero_ref_config=aero_ref_cfg,
+        )
+        status_area.success(
+            f"🚀 バックグラウンドで解析を開始しました（ケース: `./{case_name}/simulation`）。\n"
+            "メモリを節約するため、このままブラウザのタブを閉じても、ターミナルで Ctrl+C して Streamlit を終了しても計算は継続します。"
+        )
+        st.rerun()
+    except Exception as e:
+        status_area.error(f"バックグラウンド起動エラー: {e}")
 
 if run_btn:
     log_buffer = []

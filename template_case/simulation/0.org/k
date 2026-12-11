@@ -21,6 +21,11 @@ internalField   uniform 1000;
 
 boundaryField
 {
+    farfield
+    {
+        type            freestream;
+        freestreamValue $internalField;
+    }
     "(inlet_1|outlet_2)"
     {
         type            turbulentIntensityKineticEnergyInlet; // Acts as zeroGrad for outflow

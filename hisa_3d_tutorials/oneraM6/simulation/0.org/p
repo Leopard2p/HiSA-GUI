@@ -28,13 +28,13 @@ boundaryField
         type            characteristicWallPressure;
         value           $internalField;
     }
-    "(farfield)"
+    farfield
     {
         type            characteristicFarfieldPressure;
         #include        "include/freestreamConditions"
         value           $internalField;
     }
-    "(symm)"
+    symm
     {
         type            symmetry;
         value           $internalField;
