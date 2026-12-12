@@ -186,6 +186,177 @@ boundary
 """
 
 
+
+def generate_half_box_blockmesh(
+    xmin: float, xmax: float,
+    ymin: float, ymax: float,
+    z0: float, zmax: float,
+    nx: int, ny: int, nz_half: int,
+) -> str:
+    """半周直方体 (Box / Z>=z0 対称カット) 用の blockMeshDict 文字列を生成する"""
+    return f"""FoamFile
+{{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      blockMeshDict;
+}}
+
+scale 1;
+
+vertices
+(
+    ({xmin:.6f} {ymin:.6f} {z0:.6f})
+    ({xmax:.6f} {ymin:.6f} {z0:.6f})
+    ({xmax:.6f} {ymax:.6f} {z0:.6f})
+    ({xmin:.6f} {ymax:.6f} {z0:.6f})
+    ({xmin:.6f} {ymin:.6f} {zmax:.6f})
+    ({xmax:.6f} {ymin:.6f} {zmax:.6f})
+    ({xmax:.6f} {ymax:.6f} {zmax:.6f})
+    ({xmin:.6f} {ymax:.6f} {zmax:.6f})
+);
+
+blocks
+(
+    hex (0 1 2 3 4 5 6 7) ({nx} {ny} {nz_half}) simpleGrading (1 1 1)
+);
+
+boundary
+(
+    symPlane
+    {{
+        type symmetryPlane;
+        faces
+        (
+            (0 3 2 1)
+        );
+    }}
+    farfield
+    {{
+        type patch;
+        faces
+        (
+            (0 4 7 3)
+            (1 2 6 5)
+            (0 1 5 4)
+            (3 7 6 2)
+            (4 5 6 7)
+        );
+    }}
+);
+"""
+
+
+def generate_half_ogrid_blockmesh(
+    xmin: float, xmax: float,
+    yc: float, zc: float,
+    r_max: float,
+    nx: int, nt: int, nr: int,
+) -> str:
+    """半周円柱 (Half O-grid / Z>=zc 対称3ブロック構造) 用の blockMeshDict 文字列を生成する"""
+    c = 0.35 * r_max
+    r45 = r_max / math.sqrt(2.0)
+    nt_half = max(4, nt // 2)
+
+    # Z=zc 対称面上の点を含む 12頂点 × 前後2面 = 24頂点 (重複なし12頂点構成)
+    # 0: (yc-c, zc), 1: (yc+c, zc), 2: (yc+c, zc+c), 3: (yc-c, zc+c)
+    # 4: (yc-r_max, zc), 5: (yc-r45, zc+r45), 6: (yc+r45, zc+r45), 7: (yc+r_max, zc)
+    # 8..15: xmax 側対応点
+    verts = [
+        (xmin, yc - c, zc),          # 0
+        (xmin, yc + c, zc),          # 1
+        (xmin, yc + c, zc + c),      # 2
+        (xmin, yc - c, zc + c),      # 3
+        (xmin, yc - r_max, zc),      # 4
+        (xmin, yc - r45, zc + r45),  # 5
+        (xmin, yc + r45, zc + r45),  # 6
+        (xmin, yc + r_max, zc),      # 7
+        (xmax, yc - c, zc),          # 8
+        (xmax, yc + c, zc),          # 9
+        (xmax, yc + c, zc + c),      # 10
+        (xmax, yc - c, zc + c),      # 11
+        (xmax, yc - r_max, zc),      # 12
+        (xmax, yc - r45, zc + r45),  # 13
+        (xmax, yc + r45, zc + r45),  # 14
+        (xmax, yc + r_max, zc),      # 15
+    ]
+    vert_lines = "\n".join(f"    ({x:.6f} {y:.6f} {z:.6f})" for x, y, z in verts)
+
+    # 円弧中点: 4-5 (157.5度), 5-6 (90度頂点), 6-7 (22.5度)
+    ang_a = math.radians(157.5)
+    ang_b = math.radians(22.5)
+    ya, za = yc + r_max * math.cos(ang_a), zc + r_max * math.sin(ang_a)
+    yb, zb = yc + r_max * math.cos(ang_b), zc + r_max * math.sin(ang_b)
+
+    return f"""FoamFile
+{{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      blockMeshDict;
+}}
+
+scale 1;
+
+vertices
+(
+{vert_lines}
+);
+
+edges
+(
+    arc 4 5   ({xmin:.6f} {ya:.6f} {za:.6f})
+    arc 5 6   ({xmin:.6f} {yc:.6f} {zc + r_max:.6f})
+    arc 6 7   ({xmin:.6f} {yb:.6f} {zb:.6f})
+    arc 12 13 ({xmax:.6f} {ya:.6f} {za:.6f})
+    arc 13 14 ({xmax:.6f} {yc:.6f} {zc + r_max:.6f})
+    arc 14 15 ({xmax:.6f} {yb:.6f} {zb:.6f})
+);
+
+blocks
+(
+    hex (0 1 2 3 8 9 10 11)     ({nt} {nt_half} {nx}) simpleGrading (1 1 1)
+    hex (4 0 3 5 12 8 11 13)    ({nr} {nt_half} {nx}) simpleGrading (1 1 1)
+    hex (3 2 6 5 11 10 14 13)   ({nt} {nr} {nx}) simpleGrading (1 1 1)
+    hex (1 7 6 2 9 15 14 10)    ({nr} {nt_half} {nx}) simpleGrading (1 1 1)
+);
+
+boundary
+(
+    symPlane
+    {{
+        type symmetryPlane;
+        faces
+        (
+            (4 0 8 12)
+            (0 1 9 8)
+            (1 7 15 9)
+        );
+    }}
+    farfield
+    {{
+        type patch;
+        faces
+        (
+            // 入り口面 (xmin)
+            (0 3 2 1)
+            (4 5 3 0)
+            (3 5 6 2)
+            (1 2 6 7)
+            // 出口面 (xmax)
+            (8 9 10 11)
+            (12 8 11 13)
+            (11 13 14 10)
+            (9 10 14 15)
+            // 半円筒外周面
+            (4 12 13 5)
+            (5 13 14 6)
+            (6 14 15 7)
+        );
+    }}
+);
+"""
+
 def analyze_and_prepare_stl(
     stl_bytes: bytes,
     dest_stl_path: Path,
@@ -195,6 +366,7 @@ def analyze_and_prepare_stl(
     domain_scale: float,
     base_dx: float,
     stl_rotation: str = "none",
+    half_model: bool = False,
 ) -> dict:
     """STLを保存・単位変換し、Box または O-grid の blockMeshDict と snappyHexMesh パラメータを生成する"""
     dest_stl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -252,16 +424,23 @@ def analyze_and_prepare_stl(
         nt = max(8, min(60, int(round((2.0 * c) / base_dx))))
         nr = max(8, min(60, int(round((r_max - c) / base_dx))))
 
-        bmesh_content = generate_ogrid_blockmesh(
-            xmin=xmin, xmax=xmax, yc=yc, zc=zc, r_max=r_max, nx=nx, nt=nt, nr=nr
-        )
+        if half_model:
+            bmesh_content = generate_half_ogrid_blockmesh(
+                xmin=xmin, xmax=xmax, yc=yc, zc=zc, r_max=r_max, nx=nx, nt=nt, nr=nr
+            )
+            base_cells = (nx * (nt * nt + 4 * nt * nr)) // 2
+            grid_desc = f"Half O-grid Z>=zc (nx={nx}, nt={nt}, nr={nr}, R={r_max:.3f}m)"
+            loc_z = zc + 0.1 * r_max
+        else:
+            bmesh_content = generate_ogrid_blockmesh(
+                xmin=xmin, xmax=xmax, yc=yc, zc=zc, r_max=r_max, nx=nx, nt=nt, nr=nr
+            )
+            base_cells = nx * (nt * nt + 4 * nt * nr)
+            grid_desc = f"O-grid (nx={nx}, nt={nt}, nr={nr}, R={r_max:.3f}m)"
+            loc_z = zc
         blockmesh_dict_path.write_text(bmesh_content, encoding="utf-8")
-
-        base_cells = nx * (nt * nt + 4 * nt * nr)
-        grid_desc = f"O-grid (nx={nx}, nt={nt}, nr={nr}, R={r_max:.3f}m)"
         loc_x = xmin + 0.05 * (xmax - xmin)
         loc_y = yc
-        loc_z = zc
     else:
         # 直方体 (Box) 領域の計算
         ymin = float(min_coords[1]) - 0.4 * domain_scale * char_len
@@ -272,16 +451,24 @@ def analyze_and_prepare_stl(
         ny = max(10, min(150, int(round((ymax - ymin) / base_dx))))
         nz = max(10, min(150, int(round((zmax - zmin) / base_dx))))
 
-        bmesh_content = generate_box_blockmesh(
-            xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, zmin=zmin, zmax=zmax, nx=nx, ny=ny, nz=nz
-        )
+        if half_model:
+            nz_half = max(5, nz // 2)
+            bmesh_content = generate_half_box_blockmesh(
+                xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, z0=zc, zmax=zmax, nx=nx, ny=ny, nz_half=nz_half
+            )
+            base_cells = nx * ny * nz_half
+            grid_desc = f"Half Box Z>=zc ({nx}x{ny}x{nz_half})"
+            loc_z = zc + 0.1 * (zmax - zc)
+        else:
+            bmesh_content = generate_box_blockmesh(
+                xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax, zmin=zmin, zmax=zmax, nx=nx, ny=ny, nz=nz
+            )
+            base_cells = nx * ny * nz
+            grid_desc = f"Box ({nx}x{ny}x{nz})"
+            loc_z = zc
         blockmesh_dict_path.write_text(bmesh_content, encoding="utf-8")
-
-        base_cells = nx * ny * nz
-        grid_desc = f"Box ({nx}x{ny}x{nz})"
         loc_x = xmin + 0.05 * (xmax - xmin)
         loc_y = yc
-        loc_z = zc
 
     # 後流（Wake）細分化ボックス
     wake_xmin = float(min_coords[0]) - 0.2 * char_len
@@ -462,6 +649,9 @@ def update_force_coeffs_in_casedir(work_dir: Path, params: dict, stl_bbox_m=None
         a_ref = max(1e-8, dx * dz) if ref_mode == "planform" else max(1e-8, math.pi * (0.5 * max(dy, dz)) ** 2)
     else: a_ref = 1.0
     txt = cdict.read_text(encoding="utf-8")
+    if (cdict.parent / "blockMeshDict").exists() and "symPlane" in (cdict.parent / "blockMeshDict").read_text(encoding="utf-8", errors="ignore"):
+        if not (custom_aref and custom_aref > 0):
+            a_ref *= 0.5
     for k, v in [("rhoInf", rho_inf), ("magUInf", mag_u), ("lRef", l_ref), ("Aref", a_ref)]:
         txt = re.sub(rf"({k}\s+)[0-9.eE+-]+;", f"\\g<1>{v:.6g};", txt)
     if stl_bbox_m and stl_min_m:
@@ -470,6 +660,95 @@ def update_force_coeffs_in_casedir(work_dir: Path, params: dict, stl_bbox_m=None
     cdict.write_text(txt, encoding="utf-8")
     if log_callback:
         log_callback(f"[空力基準値] rhoInf={rho_inf:.4f} kg/m3 | U={mag_u:.2f} m/s | lRef={l_ref:.4f} m | Aref={a_ref:.6f} m2")
+
+
+def inject_symplane_boundary_conditions(sim_dir: Path):
+    """半周メッシュ用に対称面境界 symPlane { type symmetryPlane; } を 0.org / 0 へ追記する"""
+    for folder_name in ["0.org", "0"]:
+        bdir = sim_dir / folder_name
+        if not bdir.exists():
+            continue
+        for fpath in bdir.iterdir():
+            if not fpath.is_file():
+                continue
+            txt = fpath.read_text(encoding="utf-8", errors="ignore")
+            if "boundaryField" in txt and "symPlane" not in txt:
+                txt = re.sub(
+                    r"(boundaryField\s*\{)",
+                    r"\1\n    symPlane\n    {\n        type            symmetryPlane;\n    }",
+                    txt,
+                    count=1,
+                )
+                fpath.write_text(txt, encoding="utf-8")
+
+
+def configure_shock_amr(sim_dir: Path, enable_amr: bool, max_refinement: int = 2, max_cells: int = 4500000):
+    """衝撃波AMR用の constant/dynamicMeshDict と controlDict の grad(p) 関数を設定する"""
+    dyn_path = sim_dir / "constant" / "dynamicMeshDict"
+    cdict_path = sim_dir / "system" / "controlDict"
+
+    if not enable_amr:
+        if dyn_path.exists():
+            dyn_path.unlink()
+        return
+
+    dyn_content = f"""FoamFile
+{{
+    version     2.0;
+    format      ascii;
+    class       dictionary;
+    object      dynamicMeshDict;
+}}
+
+dynamicFvMesh   dynamicRefineFvMesh;
+
+dynamicRefineFvMeshCoeffs
+{{
+    refineInterval  20;
+    field           magGradP;
+    lowerRefineLevel 50000.0;
+    upperRefineLevel 1e12;
+    unrefineLevel   10000.0;
+    nBufferLayers   2;
+    maxRefinement   {max_refinement};
+    maxCells        {max_cells};
+    correctFluxes
+    (
+        phi none
+    );
+    dumpLevel       true;
+}}
+"""
+    dyn_path.write_text(dyn_content, encoding="utf-8")
+
+    # controlDict に magGradP (圧力勾配の大きさ) を計算する functionObject を追記
+    if cdict_path.exists():
+        ctxt = cdict_path.read_text(encoding="utf-8")
+        if "magGradP" not in ctxt and "functions" in ctxt:
+            grad_fn = """functions
+{
+    gradP_AMR
+    {
+        type            grad;
+        libs            ("libfieldFunctionObjects.so");
+        field           p;
+        result          gradP;
+        executeControl  timeStep;
+        executeInterval 1;
+        writeControl    none;
+    }
+    magGradP_AMR
+    {
+        type            mag;
+        libs            ("libfieldFunctionObjects.so");
+        field           gradP;
+        result          magGradP;
+        executeControl  timeStep;
+        executeInterval 1;
+        writeControl    none;
+    }"""
+            ctxt = ctxt.replace("functions\n{", grad_fn, 1).replace("functions{", grad_fn, 1)
+            cdict_path.write_text(ctxt, encoding="utf-8")
 
 def execute_workflow(
     template_dir: str,
@@ -519,7 +798,10 @@ def execute_workflow(
             domain_scale=stl_config["domain_scale"],
             base_dx=stl_config["base_dx"],
             stl_rotation=stl_config.get("stl_rotation", "none"),
+            half_model=bool(stl_config.get("half_model", False)),
         )
+        if stl_config.get("half_model", False):
+            inject_symplane_boundary_conditions(dst / "simulation")
         merged_params.update(res["params"])
         stl_summary = res["info"]
         if log_callback and stl_summary:

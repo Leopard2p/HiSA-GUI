@@ -4,6 +4,7 @@ set -o pipefail
 cd "${0%/*}/simulation"
 
 N_PROCS=__N_PROCS__
+USE_POLY=__USE_POLY__
 
 echo "=== 1. blockMesh 実行 ==="
 blockMesh | tee log.blockMesh
@@ -20,6 +21,13 @@ if [ "$N_PROCS" -gt 1 ]; then
 else
     echo "=== 3. 単一コアメッシュ生成 ==="
     snappyHexMesh -overwrite | tee log.snappyHexMesh
+fi
+
+if [ "$USE_POLY" = "1" ]; then
+    echo "=== 3.5. ポリヘドラルメッシュ変換 (polyDualMesh) ==="
+    if ! polyDualMesh 60 -concaveMultiCells -overwrite | tee log.polyDualMesh; then
+        echo "⚠️ polyDualMesh の変換が複雑形状のためスキップされました。元の snappyHexMesh (六面体ベース) を維持して続行します。"
+    fi
 fi
 
 echo "=== 4. checkMesh 実行 ==="

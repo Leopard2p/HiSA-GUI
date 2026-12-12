@@ -1,3 +1,4 @@
+import resource_guard
 from run_openfoam import get_active_process, stop_active_process
 import io
 import math
@@ -433,6 +434,11 @@ with tab_mesh:
                 help="ロケットや飛翔体など軸対称に近い形状では「円柱 (O-grid)」を選ぶとセル数を約30〜40%削減できます。",
             )
             domain_shape_code = "ogrid" if "O-grid" in domain_shape_label else "box"
+            half_model = st.checkbox(
+                "半周メッシュにする（Z=0 対称カット・セル数と負荷を約50%削減）",
+                value=True,
+                help="左右対称機体（横滑り角 β=0°）の場合、Z>=0 の半周のみ解析し対称境界(symmetryPlane)と基準面積Arefの1/2補正を自動適用します。",
+            )
 
             domain_scale = st.slider("計算領域の倍率 (物体全長 L 基準)", min_value=5, max_value=30, value=15)
             base_cell_size = st.number_input(
@@ -448,6 +454,16 @@ with tab_mesh:
                 n_layers = st.number_input("境界層数 (nSurfaceLayers)", min_value=0, max_value=20, value=3)
                 expansion_ratio = st.number_input("境界層膨張率", min_value=1.05, max_value=1.50, value=1.20, step=0.05)
                 wake_level = st.slider("後流(Wake)細分化レベル", 0, 5, 2)
+                use_polyhedral = st.checkbox(
+                    "ポリヘドラルメッシュに変換する (polyDualMesh)",
+                    value=False,
+                    help="snappyHexMesh後の格子を多面体メッシュへ双対変換し、斜め衝撃波での数値拡散を抑えます（※有効時は境界層数を0にしてください）。",
+                )
+                enable_amr = st.checkbox(
+                    "衝撃波AMRを有効にする (dynamicRefineFvMesh)",
+                    value=False,
+                    help="計算中に圧力勾配(|∇p|)が大きい衝撃波・膨張波付近のセルだけを自動で最大2段階細分化します。",
+                )
 
         # --- メッシュ生成前の 3D 領域＆STL プレビュー ---
         if uploaded_stl is not None:
@@ -575,6 +591,7 @@ with tab_monitor:
 # ==========================================
 # 実行ハンドラ（メッシュ単体生成 & 解析実行）
 # ==========================================
+resource_guard.render_resource_safety_panel(Path(f"./{case_name}/simulation"), int(n_procs))
 common_params = {
     "UX": f"{ux:.4f}",
     "UY": f"{uy:.4f}",
@@ -582,6 +599,9 @@ common_params = {
     "TEMPERATURE": f"{temperature:.2f}",
     "END_TIME": str(int(end_time)),
     "N_PROCS": str(int(n_procs)),
+    "USE_POLY": "1" if locals().get("use_polyhedral", False) else "0",
+    "ENABLE_AMR": "1" if locals().get("enable_amr", False) else "0",
+    "AMR_MAX_CELLS": "4500000",
 }
 
 if is_3d_stl:
@@ -690,6 +710,7 @@ if mesh_btn and is_3d_stl:
                 "stl_bytes": uploaded_stl.getvalue(),
                 "is_mm": stl_unit.startswith("mm"),
                 "domain_shape": domain_shape_code,
+                "half_model": half_model,
                 "domain_scale": float(domain_scale),
                 "base_dx": float(base_cell_size),
                 "stl_rotation": rot_map[stl_rot_label],
