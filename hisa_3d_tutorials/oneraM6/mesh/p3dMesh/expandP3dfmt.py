@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 import re
 from shutil import copyfile
@@ -10,15 +10,15 @@ def expandStr(no, file):
     for line in lines:
         s      = line.strip()
                 
-        find   = bool(re.search(re.escape(str(no))+'\*', s))
+        find   = bool(re.search(re.escape(str(no))+r'\*', s))
 
         if (find):
-            result = re.findall (re.escape(str(no))+'\*(.*?),', s, re.DOTALL)
+            result = re.findall (re.escape(str(no))+r'\*(.*?),', s, re.DOTALL)
             sAdd   = " "
             for i in range(no):
                 sAdd += result[0] + "  "
                 
-            s      = re.sub(re.escape(str(no))+'\*(.*?),', sAdd, s, flags=re.DOTALL)
+            s      = re.sub(re.escape(str(no))+r'\*(.*?),', sAdd, s, flags=re.DOTALL)
         
         data   += s+"\n"
     return data

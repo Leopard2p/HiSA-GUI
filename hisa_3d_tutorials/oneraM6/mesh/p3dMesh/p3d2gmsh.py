@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 """
 Convert files from NASA's Plot3D mesh format to Gmsh's MSH.
