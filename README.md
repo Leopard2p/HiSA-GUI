@@ -1,31 +1,33 @@
 # HiSA-GUI
 
-WSL2 (Ubuntu) + OpenFOAM + HiSA 環境で、圧縮性流体解析のケース作成・実行・監視をブラウザ (Streamlit) から操作する教育用 GUI です。
+An educational browser-based GUI (Streamlit) for setting up, running, and monitoring compressible CFD simulations using OpenFOAM and HiSA on WSL2 (Ubuntu) or native Linux.
 
-## 1. 主な機能と解析モード
+> Note: The current Streamlit UI labels are in Japanese. This README pairs key menu names with English translations.
 
-- `2D NACA翼型 (テンプレート)`: 初回動作確認向け。低負荷で実行可能
-- `3D STL自動メッシュ`: `blockMesh` + `snappyHexMesh` で任意 STL を自動メッシュ化 (ロール角回転・半周対称カット・O-grid 領域対応)
-- `3D チュートリアル (ONERA M6)`: 同梱の Plot3D データ (`m6wing`) を `gmshToFoam` で変換して解析
-- 設定の永続化: `case_config.json` に条件を保存し、元 STL (`source_stl/original.stl`) もケース内に保持
-- 監視と可視化: 残差グラフ (`log.hisa`)、空力係数 (`Cd` / `Cl` / `CmPitch` / `CmRoll`)、バックグラウンド実行、ParaView 連携
+## 1. Features and Analysis Modes
 
-## 2. 動作環境・事前準備
+- **2D NACA Airfoil Template** (`2D NACA翼型 (テンプレート)`): Lightweight case recommended for initial verification.
+- **3D STL Auto-Mesh** (`3D STL自動メッシュ`): Automatically meshes uploaded STL geometries with `blockMesh` + `snappyHexMesh` (supports unit selection, nose orientation alignment to `-X`, roll rotation, `Z=0` half-model symmetry cut, and Box/O-grid domains).
+- **3D Tutorial - ONERA M6** (`3D チュートリアル (ONERA M6)`): Converts bundled Plot3D data (`m6wing`) via `gmshToFoam` and runs HiSA.
+- **Case Persistence**: Saves GUI inputs to `case_config.json` and stores the original STL at `source_stl/original.stl` for easy reloading.
+- **Monitoring and Visualization**: Plots residuals (`log.hisa`) and aerodynamic coefficients (`Cd`, `Cl`, `CmPitch`, `CmRoll`), supports background runs, and launches ParaView.
 
-- OS: Windows 10/11 + WSL2 (Ubuntu 22.04 / 24.04 など) またはネイティブ Linux
-- CFD: OpenFOAM (OpenCFD 版 v2312 で動作確認) + HiSA ソルバー
-- 任意: ParaView (WSL2 側で `paraview` コマンドから起動できる環境)
+## 2. Requirements
 
-OpenFOAM 環境を読み込んだターミナルで、以下が解決できることを確認してください。
+- **OS**: Windows 10/11 with WSL2 (Ubuntu 22.04 / 24.04) or native Linux
+- **CFD**: OpenFOAM (tested with OpenCFD v2312) and the HiSA solver
+- **Optional**: ParaView (accessible via the `paraview` command on Linux / WSL2)
+
+After sourcing your OpenFOAM environment, confirm these commands are available:
 
 ```bash
 echo $WM_PROJECT_DIR
 which hisa blockMesh snappyHexMesh decomposePar reconstructPar
 ```
 
-## 3. 取得と Python パッケージ導入 (6種)
+## 3. Installation
 
-最近の Ubuntu では `venv` (仮想環境) の利用を推奨します。
+Using a Python virtual environment (`venv`) is recommended on modern Ubuntu releases:
 
 ```bash
 git clone [https://github.com/Leopard2p/HiSA-GUI.git](https://github.com/Leopard2p/HiSA-GUI.git)
@@ -36,65 +38,65 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-同梱 `requirements.txt` に含まれる外部パッケージ (6種):
+Packages listed in `requirements.txt` (6 total):
 
-| パッケージ | 主な用途 |
+| Package | Purpose |
 |---|---|
-| `streamlit` | Web GUI 本体 |
-| `numpy` | 数値計算・メッシュ座標処理 |
-| `pandas` | 残差・空力係数ログ集計 |
-| `plotly` | 3D STL / 計算領域プレビュー |
-| `numpy-stl` | STL ファイル読み書き・回転 |
-| `psutil` | 実行プロセス・リソース確認 |
+| `streamlit` | Web GUI framework |
+| `numpy` | Numerical operations and mesh coordinates |
+| `pandas` | Parsing residuals and force coefficients |
+| `plotly` | Interactive 3D STL and domain preview |
+| `numpy-stl` | STL loading and rotation |
+| `psutil` | Process and system resource monitoring |
 
-## 4. 起動と 2D NACA 翼型から始める手順
+## 4. Quick Start (2D NACA Airfoil)
 
-まず負荷の軽い `2D NACA翼型 (テンプレート)` で疎通確認を行います。
+Start with the lightweight 2D NACA airfoil mode to verify your setup:
 
 ```bash
 source .venv/bin/activate
 streamlit run app.py
 ```
 
-表示されたローカル URL をブラウザで開き、次の順で操作します。
+Open the local URL printed in the terminal, then follow these steps:
 
-1. 左サイドバー **1. 解析モード選択** で `2D NACA翼型 (テンプレート)` を選択
-2. **2. ケース管理** で未使用のフォルダ名 (例: `run_case_gui_01`) を確認または自動セット
-3. **気流・ソルバー設定** タブでマッハ数・迎角・静圧・静温・`endTime` を設定 (2D モードは 1 コア固定)
-4. **3. 実行操作** で解析を実行 (任意で `現在の設定をこのケースに保存` ボタンで `case_config.json` に保存可能)
-5. **計算モニタ・結果可視化** タブで `log.hisa` の残差グラフを確認 (`postProcessing` に `coefficient.dat` が生成されるケースでは空力係数グラフも表示)
+1. In **1. Analysis Mode** (`1. 解析モード選択`), select `2D NACA翼型 (テンプレート)`.
+2. In **2. Case Management** (`2. ケース管理`), confirm or auto-generate an unused folder name (for example, `run_case_gui_01`).
+3. In the **Flow and Solver Settings** tab (`気流・ソルバー設定`), set Mach number, angle of attack, static pressure, static temperature, and `endTime` (2D mode runs on 1 core).
+4. In **3. Execution** (`3. 実行操作`), start the simulation. Use the save button (`現在の設定をこのケースに保存`) at any time to write `case_config.json`.
+5. In the **Monitor and Results** tab (`計算モニタ・結果可視化`), inspect residuals from `log.hisa`. When `postProcessing/.../coefficient.dat` exists, aerodynamic coefficients are plotted automatically.
 
-### 3D モード利用時の補足
+### Notes for 3D Modes
 
-- **3D STL自動メッシュ**: STL 単位 (m/mm)・ノーズ向き (`-X` へ自動回転)・ロール角 (0/45/90 度など)・`Z=0` 半周対称カットを設定してから **Step 1: メッシュのみ生成** を実行。完了後に Step 2 の流体解析へ進む
-- **ONERA M6**: 同梱の `p3d2gmsh.py` / `expandP3dfmt.py` は `python3` で動作するため、外部 `gmsh` の追加導入は不要
-- **バックグラウンド実行**: ブラウザや Streamlit を閉じても計算を継続可能。再開後はブラウザを再読込 (F5) して最新状態を確認
+- **3D STL Auto-Mesh**: Set STL units (`m`/`mm`), nose direction (rotated to `-X`), roll angle (e.g., `0`/`45`/`90` deg), and optional `Z=0` half-model cut before running **Step 1: Generate Mesh** (`Step 1: メッシュのみ生成`). Run **Step 2** after meshing completes.
+- **ONERA M6**: Bundled scripts (`p3d2gmsh.py`, `expandP3dfmt.py`) run with `python3`, so a separate `gmsh` installation is not required.
+- **Background Execution**: Simulations continue even if you close the browser tab or stop Streamlit. Reload the browser (`F5`) and reopen the case to inspect updated results.
 
-## 5. ParaView 連携
+## 5. ParaView Integration
 
-GUI 内の ParaView 起動ボタンは WSLg での描画崩れを避けるため、ソフトウェアレンダリング指定で以下を実行します。
+To avoid rendering glitches on WSLg, the GUI launches ParaView with software rendering enabled:
 
 ```bash
 env LIBGL_ALWAYS_SOFTWARE=1 paraview simulation.foam
 ```
 
-- 手動で開く場合: `cd <ケース名>/simulation && env LIBGL_ALWAYS_SOFTWARE=1 paraview simulation.foam`
-- 並列計算のまま開く場合: ParaView 側で Case Type を `Decomposed Case` に切替 (`reconstructPar` 済みなら `Reconstructed Case`)
-- WSL 内に ParaView が未導入の場合: `paraview` をインストールするか、Windows 版 ParaView から `simulation.foam` を開く
+- Manual launch: `cd <case_name>/simulation && env LIBGL_ALWAYS_SOFTWARE=1 paraview simulation.foam`
+- Parallel cases: switch **Case Type** in ParaView to `Decomposed Case` (or `Reconstructed Case` after `reconstructPar`).
+- If ParaView is not installed inside WSL2, install it on Ubuntu or open `simulation.foam` with Windows ParaView.
 
-## 6. 主要ディレクトリ構成
+## 6. Repository Structure
 
-- `app.py` / `run_openfoam.py` / `case_config.py` / `resource_guard.py`: GUI 本体・実行制御・設定保存・リソース安全確認
-- `requirements.txt`: Python 依存パッケージ一覧 (6種)
-- `template_case/`: 2D NACA 翼型テンプレート (`nacaAirfoil.*`)
-- `template_stl_3d/`: 3D STL 自動メッシュテンプレート (`blockMeshDict` / `snappyHexMeshDict`)
-- `hisa_3d_tutorials/oneraM6/`: ONERA M6 チュートリアル一式
+- `app.py` / `run_openfoam.py` / `case_config.py` / `resource_guard.py`: Streamlit GUI, workflow runner, configuration persistence, and resource safety checks
+- `requirements.txt`: Python dependencies (6 packages)
+- `template_case/`: 2D NACA airfoil template (`nacaAirfoil.*`)
+- `template_stl_3d/`: 3D STL auto-mesh template (`blockMeshDict` / `snappyHexMeshDict`)
+- `hisa_3d_tutorials/oneraM6/`: ONERA M6 tutorial files
 
-## 7. 出典表記・ライセンス
+## 7. Attribution and License
 
-- 本リポジトリは **OpenFOAM** および **HiSA (High-Speed Aerodynamics)** ソルバーを利用する教育目的の GUI ラッパーです。
-- `template_case/` (2D NACA 翼型) および `hisa_3d_tutorials/oneraM6/` (ONERA M6 `m6wing` データ・`p3d2gmsh.py`・`expandP3dfmt.py`) には、OpenFOAM / HiSA の公式チュートリアル等に由来するファイルが含まれます。
-- 外部公開・再配布・授業配布を行う際は、OpenFOAM / HiSA および各元データのライセンス条件・著作権表示を確認し、本リポジトリの `LICENSE` および元表記を遵守してください。
+- This repository is an educational GUI wrapper built around **OpenFOAM** and **HiSA (High-Speed Aerodynamics)**.
+- `template_case/` (2D NACA airfoil) and `hisa_3d_tutorials/oneraM6/` (`m6wing` geometry, `p3d2gmsh.py`, and `expandP3dfmt.py`) include files derived from upstream OpenFOAM / HiSA tutorials.
+- Before redistributing or using publicly in a course, verify upstream license terms and copyright notices and maintain matching license compliance (for example, by adding a `LICENSE` file if not yet present).
 
 ---
 GitHub: https://github.com/Leopard2p/HiSA-GUI
