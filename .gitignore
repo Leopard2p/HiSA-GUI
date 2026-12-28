@@ -15,3 +15,7 @@ hisa_3d_tutorials/oneraM6/mesh/log.*
 hisa_3d_tutorials/oneraM6/mesh/p3dMesh/*.msh
 hisa_3d_tutorials/oneraM6/mesh/p3dMesh/*.p3dfmt
 hisa_3d_tutorials/oneraM6/simulation/constant/polyMesh/
+
+*.bak_*
+
+basicfinner_*/

@@ -15,6 +15,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from stl import mesh as stl_mesh
 from run_openfoam import execute_workflow, extract_total_cells
+import case_config
 
 
 def get_next_available_case_name(base_prefix: str) -> str:
@@ -98,7 +99,14 @@ def load_latest_force_coeffs(sim_dir: Path) -> pd.DataFrame | None:
     post_dir = sim_dir / "postProcessing"
     if not post_dir.exists():
         return None
-    coeff_files = sorted(post_dir.rglob("coefficient.dat"))
+    def _coeff_sort_key(fp: Path):
+        # OpenFOAM の postProcessing/<func>/<time>/coefficient.dat を時刻の数値順で並べる
+        try:
+            return (1, float(fp.parent.name), fp.as_posix())
+        except ValueError:
+            return (0, 0.0, fp.as_posix())
+
+    coeff_files = sorted(post_dir.rglob("coefficient.dat"), key=_coeff_sort_key)
     if not coeff_files:
         return None
     lines = coeff_files[-1].read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -131,6 +139,8 @@ def build_domain_stl_preview(
     domain_scale: float,
     base_dx: float,
     show_full_domain: bool = True,
+    roll_deg: float = 0.0,
+    show_symmetry_plane: bool = False,
 ):
     """メッシュ生成前にSTLと計算領域(Box/O-grid)の位置・向き関係を3D可視化する"""
     m = stl_mesh.Mesh.from_file("preview.stl", fh=io.BytesIO(stl_bytes))
@@ -146,6 +156,8 @@ def build_domain_stl_preview(
         m.rotate([0.0, 0.0, 1.0], math.radians(90.0))
     elif stl_rotation == "neg_y_to_neg_x":
         m.rotate([0.0, 0.0, 1.0], math.radians(-90.0))
+    if abs(roll_deg) > 1e-6:
+        m.rotate([1.0, 0.0, 0.0], math.radians(roll_deg))
 
     min_c = m.min_
     max_c = m.max_
@@ -248,6 +260,26 @@ def build_domain_stl_preview(
     else:
         grid_info = "STL単体拡大表示中"
 
+    if show_symmetry_plane:
+        _pad = float(np.max(sizes)) * 0.35
+        _x0, _x1 = float(min_c[0]) - _pad, float(max_c[0]) + _pad
+        _y0, _y1 = float(min_c[1]) - _pad, float(max_c[1]) + _pad
+        fig.add_trace(
+            go.Mesh3d(
+                x=[_x0, _x1, _x1, _x0],
+                y=[_y0, _y0, _y1, _y1],
+                z=[0.0, 0.0, 0.0, 0.0],
+                i=[0, 0],
+                j=[1, 2],
+                k=[2, 3],
+                color="#ef4444",
+                opacity=0.28,
+                name="Z=0 対称面",
+                showscale=False,
+                hoverinfo="name",
+            )
+        )
+
     fig.update_layout(
         scene=dict(
             aspectmode="data",
@@ -267,12 +299,188 @@ def build_domain_stl_preview(
 # ==========================================
 # 左サイドバー：解析モード切替 & 実行コントロール
 # ==========================================
+# --- ケースごとの設定保存・復元ヘルパー (case_config.py) ---
+_max_cpus_init = os.cpu_count() or 8
+_default_cpus_init = min(4, max(1, _max_cpus_init // 2))
+
+_CFG_SPEC = [
+    ("cfg_analysis_mode", "2D NACA翼型 (テンプレート)", "choice", [
+        "2D NACA翼型 (テンプレート)",
+        "3D STL自動メッシュ",
+        "3D チュートリアル (ONERA M6)",
+    ]),
+    ("cfg_aero_ref_label", "自動: 最大断面積 π(D/2)² (ロケット標準)", "choice", [
+        "自動: 最大断面積 π(D/2)² (ロケット標準)",
+        "自動: 平面投影面積 ΔX × ΔZ (翼用)",
+        "手動入力する",
+    ]),
+    ("cfg_custom_aref", 0.01, "float", (1e-6, None)),
+    ("cfg_custom_lref", 1.0, "float", (1e-4, None)),
+    ("cfg_aref_is_full", True, "bool", None),
+    ("cfg_use_cofr", False, "bool", None),
+    ("cfg_cofr_x", 0.0, "float", (None, None)),
+    ("cfg_cofr_y", 0.0, "float", (None, None)),
+    ("cfg_cofr_z", 0.0, "float", (None, None)),
+    ("cfg_stl_unit", "m (メートル)", "choice", ["m (メートル)", "mm (ミリメートル)"]),
+    ("cfg_stl_rot_label", "そのまま (すでにノーズが -X 向き)", "choice", [
+        "そのまま (すでにノーズが -X 向き)",
+        "ノーズが +X 向き (前後反転 180°)",
+        "ノーズが +Z 向き (ZアップCADで上向き作成)",
+        "ノーズが -Z 向き (ZアップCADで下向き作成)",
+        "ノーズが +Y 向き (YアップCADで上向き作成)",
+        "ノーズが -Y 向き (YアップCADで下向き作成)",
+    ]),
+    ("cfg_domain_shape_label", "直方体 (Box)", "choice", ["直方体 (Box)", "円柱 (O-grid / 5ブロック)"]),
+    ("cfg_half_model", True, "bool", None),
+    ("stl_roll_deg", 0.0, "float", (-180.0, 180.0)),
+    ("show_sym_plane", True, "bool", None),
+    ("cfg_domain_scale", 15, "int", (5, 30)),
+    ("cfg_base_cell_size", 0.100, "float", (0.001, None)),
+    ("cfg_surf_min_level", 2, "int", (1, 6)),
+    ("cfg_surf_max_level", 4, "int", (1, 7)),
+    ("cfg_n_layers", 3, "int", (0, 20)),
+    ("cfg_expansion_ratio", 1.20, "float", (1.05, 1.50)),
+    ("cfg_wake_level", 2, "int", (0, 5)),
+    ("cfg_use_polyhedral", False, "bool", None),
+    ("cfg_enable_amr", False, "bool", None),
+    ("cfg_mach", 1.8, "float", (0.1, 10.0)),
+    ("cfg_aoa_deg", 5.0, "float", (-30.0, 30.0)),
+    ("cfg_pressure", 100000.0, "float", (100.0, None)),
+    ("cfg_temperature", 300.0, "float", (50.0, None)),
+    ("cfg_end_time", 500, "int", (10, 100000)),
+    ("cfg_n_procs", _default_cpus_init, "int", (1, _max_cpus_init)),
+]
+
+
+def _coerce_cfg_value(val, default, kind: str, rule):
+    if kind == "choice":
+        return val if val in rule else default
+    if kind == "bool":
+        return bool(val) if isinstance(val, (bool, int)) else default
+    if kind in ("int", "float"):
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(num):
+            return default
+        lo, hi = rule
+        if lo is not None and num < lo:
+            num = lo
+        if hi is not None and num > hi:
+            num = hi
+        return int(round(num)) if kind == "int" else float(num)
+    return default
+
+
+def _list_existing_cases() -> list[str]:
+    names = []
+    for d in Path(".").iterdir():
+        if not d.is_dir() or d.name.startswith("."):
+            continue
+        if (d / "case_config.json").exists() or (d / "simulation").exists() or (d / "mesh").exists():
+            names.append(d.name)
+    return sorted(names)
+
+
+# ウィジェット描画「前」にケース切替・自動連番・設定復元を反映する
+if "_pending_load_case" in st.session_state:
+    _target = st.session_state.pop("_pending_load_case")
+    _target_dir = Path(f"./{_target}")
+    st.session_state["cfg_case_name"] = _target
+    _new_shadow = {}
+    _loaded_json = case_config.load_case_config(_target_dir)
+    if _loaded_json is not None:
+        _widgets = _loaded_json.get("widgets", {})
+        if not isinstance(_widgets, dict):
+            _widgets = {}
+        for _k, _def, _kind, _rule in _CFG_SPEC:
+            _v = _coerce_cfg_value(_widgets.get(_k, _def), _def, _kind, _rule)
+            _new_shadow[_k] = _v
+            st.session_state[_k] = _v
+        _saved_stl = case_config.load_source_stl(_target_dir)
+        st.session_state["_loaded_stl_case"] = _target
+        st.session_state["_loaded_stl_bytes"] = _saved_stl
+        st.session_state["_loaded_stl_name"] = _loaded_json.get("stl_filename") or "original.stl"
+        _saved_at = _loaded_json.get("saved_at", "不明")
+        _stl_note = " / 元STL復元あり" if _saved_stl is not None else " / 元STL未保存"
+        st.session_state["_cfg_notice"] = ("success", f"`{_target}` の設定を読み込みました（保存: {_saved_at}{_stl_note}）")
+    else:
+        for _k, _def, _kind, _rule in _CFG_SPEC:
+            _new_shadow[_k] = _def
+            st.session_state[_k] = _def
+        st.session_state["_loaded_stl_case"] = _target
+        st.session_state["_loaded_stl_bytes"] = case_config.load_source_stl(_target_dir)
+        st.session_state["_loaded_stl_name"] = "original.stl"
+        _fb = case_config.infer_fallback_from_controldict(_target_dir)
+        if _fb:
+            _notes = []
+            if "end_time" in _fb:
+                _v = _coerce_cfg_value(_fb["end_time"], 500, "int", (10, 100000))
+                _new_shadow["cfg_end_time"] = _v
+                st.session_state["cfg_end_time"] = _v
+                _notes.append(f"endTime={_v}")
+            if "lref" in _fb:
+                _v = _coerce_cfg_value(_fb["lref"], 1.0, "float", (1e-4, None))
+                _new_shadow["cfg_custom_lref"] = _v
+                st.session_state["cfg_custom_lref"] = _v
+                _notes.append(f"lRef={_v}")
+            if "aref_raw" in _fb:
+                _v = _coerce_cfg_value(_fb["aref_raw"], 0.01, "float", (1e-6, None))
+                _new_shadow["cfg_aero_ref_label"] = "手動入力する"
+                _new_shadow["cfg_custom_aref"] = _v
+                _new_shadow["cfg_aref_is_full"] = False
+                st.session_state["cfg_aero_ref_label"] = "手動入力する"
+                st.session_state["cfg_custom_aref"] = _v
+                st.session_state["cfg_aref_is_full"] = False
+                _notes.append(f"Aref={_v}（補正後値として1/2補正OFF）")
+            if "cofr" in _fb and len(_fb["cofr"]) == 3:
+                _new_shadow["cfg_use_cofr"] = True
+                st.session_state["cfg_use_cofr"] = True
+                for _ck, _cv in zip(("cfg_cofr_x", "cfg_cofr_y", "cfg_cofr_z"), _fb["cofr"]):
+                    _v = _coerce_cfg_value(_cv, 0.0, "float", (None, None))
+                    _new_shadow[_ck] = _v
+                    st.session_state[_ck] = _v
+                _notes.append("CofR=" + str(tuple(_fb["cofr"])))
+            if "write_interval" in _fb:
+                _notes.append(f"参考: writeInterval={_fb['write_interval']}")
+            if "purge_write" in _fb:
+                _notes.append(f"参考: purgeWrite={_fb['purge_write']}")
+            st.session_state["_cfg_notice"] = (
+                "info",
+                f"`{_target}` には case_config.json が無いため controlDict から一部を補完しました（"
+                + " / ".join(_notes)
+                + "）。気流条件やSTL回転角は初期値のままなので必要に応じて修正し保存してください。",
+            )
+        else:
+            st.session_state["_cfg_notice"] = (
+                "warning",
+                f"`{_target}` には case_config.json も controlDict も見つかりませんでした。",
+            )
+    st.session_state["_cfg_shadow"] = _new_shadow
+
+if "auto_case_name" in st.session_state:
+    st.session_state["cfg_case_name"] = st.session_state.pop("auto_case_name")
+
+_shadow = st.session_state.setdefault("_cfg_shadow", {})
+for _k, _def, _kind, _rule in _CFG_SPEC:
+    if _k in st.session_state:
+        _shadow[_k] = _coerce_cfg_value(st.session_state[_k], _def, _kind, _rule)
+    else:
+        _shadow.setdefault(_k, _def)
+        st.session_state[_k] = _shadow[_k]
+
+if "cfg_case_name" not in st.session_state:
+    st.session_state["cfg_case_name"] = "run_case_gui_01"
+
+_do_save_cfg = False
+
 with st.sidebar:
     st.header("1. 解析モード選択")
     analysis_mode = st.radio(
         "解析対象",
         ["2D NACA翼型 (テンプレート)", "3D STL自動メッシュ", "3D チュートリアル (ONERA M6)"],
-        index=0,
+        key="cfg_analysis_mode",
     )
     is_3d_stl = analysis_mode == "3D STL自動メッシュ"
     is_onera = analysis_mode == "3D チュートリアル (ONERA M6)"
@@ -281,25 +489,61 @@ with st.sidebar:
     st.header("2. ケース管理")
     aero_ref_cfg = None
     if is_3d_stl:
-        aero_ref_label = st.selectbox('基準面積 Aref の算出方式', ['自動: 最大断面積 π(D/2)² (ロケット標準)', '自動: 平面投影面積 ΔX × ΔZ (翼用)', '手動入力する'])
+        aero_ref_label = st.selectbox(
+            '基準面積 Aref の算出方式',
+            ['自動: 最大断面積 π(D/2)² (ロケット標準)', '自動: 平面投影面積 ΔX × ΔZ (翼用)', '手動入力する'],
+            key="cfg_aero_ref_label",
+        )
         if aero_ref_label == '手動入力する':
             c1, c2 = st.columns(2)
-            custom_aref = c1.number_input('基準面積 Aref [m²]', min_value=1e-6, value=0.01, format='%.6f')
-            custom_lref = c2.number_input('基準長 lRef [m]', min_value=1e-4, value=1.0, format='%.4f')
-            aero_ref_cfg = {'ref_mode': 'manual', 'custom_aref': custom_aref, 'custom_lref': custom_lref}
+            custom_aref = c1.number_input('基準面積 Aref [m²]', min_value=1e-6, format='%.6f', key="cfg_custom_aref")
+            custom_lref = c2.number_input('基準長 lRef [m]', min_value=1e-4, format='%.4f', key="cfg_custom_lref")
+            aref_is_full = st.checkbox('入力した Aref はフルモデル値（半周メッシュ時は 1/2 補正）', key="cfg_aref_is_full")
+            aero_ref_cfg = {'ref_mode': 'manual', 'custom_aref': custom_aref, 'custom_lref': custom_lref, 'aref_is_full': aref_is_full}
         else:
-            aero_ref_cfg = {'ref_mode': 'planform' if '平面投影面積' in aero_ref_label else 'frontal', 'custom_aref': None, 'custom_lref': None}
+            aero_ref_cfg = {'ref_mode': 'planform' if '平面投影面積' in aero_ref_label else 'frontal', 'custom_aref': None, 'custom_lref': None, 'aref_is_full': True}
+        if st.checkbox('モーメント基準点 CofR を手動指定する', key="cfg_use_cofr"):
+            cx, cy, cz = st.columns(3)
+            aero_ref_cfg['custom_cofr'] = (
+                cx.number_input('CofR X [m]', format='%.4f', key="cfg_cofr_x"),
+                cy.number_input('CofR Y [m]', format='%.4f', key="cfg_cofr_y"),
+                cz.number_input('CofR Z [m]', format='%.4f', key="cfg_cofr_z"),
+            )
         default_case = "run_case_stl_01"
     elif is_onera:
         default_case = "run_case_onera_01"
     else:
         default_case = "run_case_gui_01"
-    case_name = st.text_input("出力フォルダ名", value=st.session_state.pop("auto_case_name", default_case))
+    _existing_cases = _list_existing_cases()
+    if _existing_cases:
+        _lc1, _lc2 = st.columns([3, 1])
+        _cur_cn = st.session_state.get("cfg_case_name", "")
+        _pick_idx = _existing_cases.index(_cur_cn) if _cur_cn in _existing_cases else 0
+        _selected_existing = _lc1.selectbox(
+            "既存ケースから読込",
+            _existing_cases,
+            index=_pick_idx,
+            label_visibility="collapsed",
+        )
+        if _lc2.button("読込", use_container_width=True, key="btn_load_case"):
+            st.session_state["_pending_load_case"] = _selected_existing
+            st.rerun()
+    case_name = st.text_input("出力フォルダ名", key="cfg_case_name")
     prefix_guess = "run_case_onera" if is_onera else ("run_case_stl" if is_3d_stl else "run_case")
     if st.button("➕ 未使用の連番フォルダ名を自動セット", use_container_width=True):
         st.session_state["auto_case_name"] = get_next_available_case_name(prefix_guess)
         st.rerun()
-    case_dir_exists = Path(f"./{case_name}").exists() and any(Path(f"./{case_name}").iterdir())
+    if st.button("💾 現在の設定をこのケースに保存", use_container_width=True, key="btn_save_case_cfg"):
+        _do_save_cfg = True
+    sidebar_cfg_notice_area = st.empty()
+    if "_cfg_notice" in st.session_state:
+        _lv, _msg = st.session_state.pop("_cfg_notice")
+        getattr(sidebar_cfg_notice_area, _lv)(_msg)
+    _case_path = Path(f"./{case_name}")
+    _draft_only_names = {"case_config.json", ".case_config.json.tmp", "source_stl"}
+    case_dir_exists = _case_path.exists() and any(
+        _e.name not in _draft_only_names for _e in _case_path.iterdir()
+    )
     if case_dir_exists:
         st.warning(f"⚠️ `{case_name}` には既存データがあります。新規メッシュ生成・新規解析を行う場合は、新しいフォルダ名を作成してください（既存の Step 2 再計算のみ実行可能です）。")
     sim_dir = Path(f"./{case_name}/simulation")
@@ -396,10 +640,10 @@ with tab_mesh:
                 _stl_sig = f"{uploaded_stl.name}_{uploaded_stl.size}"
                 if st.session_state.get("last_uploaded_stl_sig") != _stl_sig:
                     st.session_state["last_uploaded_stl_sig"] = _stl_sig
-                    if Path(f"./{case_name}").exists():
+                    if (Path(f"./{case_name}/simulation")).exists() or (Path(f"./{case_name}/mesh")).exists():
                         st.session_state["auto_case_name"] = get_next_available_case_name("run_case_stl")
                         st.rerun()
-            stl_unit = st.selectbox("STLの単位系", ["m (メートル)", "mm (ミリメートル)"])
+            stl_unit = st.selectbox("STLの単位系", ["m (メートル)", "mm (ミリメートル)"], key="cfg_stl_unit")
             stl_rot_label = st.selectbox(
                 "元STLのノーズ(先端)の向き → 自動で上流(-X)へ向けます",
                 [
@@ -411,6 +655,7 @@ with tab_mesh:
                     "ノーズが -Y 向き (YアップCADで下向き作成)",
                 ],
                 help="どの軸向きで作られたSTLでも、ノーズが赤い矢印(上流 -X)と向かい合うように自動回転します。",
+                key="cfg_stl_rot_label",
             )
             rot_map = {
                 "そのまま (すでにノーズが -X 向き)": "none",
@@ -420,8 +665,30 @@ with tab_mesh:
                 "ノーズが +Y 向き (YアップCADで上向き作成)": "pos_y_to_neg_x",
                 "ノーズが -Y 向き (YアップCADで下向き作成)": "neg_y_to_neg_x",
             }
+            effective_stl_bytes = None
+            effective_stl_name = None
+            _stl_is_new_upload = False
+            if uploaded_stl is not None:
+                effective_stl_bytes = uploaded_stl.getvalue()
+                effective_stl_name = uploaded_stl.name
+                _stl_is_new_upload = True
+            else:
+                _saved_bytes = None
+                if st.session_state.get("_loaded_stl_case") == case_name:
+                    _saved_bytes = st.session_state.get("_loaded_stl_bytes")
+                if _saved_bytes is None:
+                    _saved_bytes = case_config.load_source_stl(Path(f"./{case_name}"))
+                if _saved_bytes is not None:
+                    effective_stl_bytes = _saved_bytes
+                    effective_stl_name = (
+                        st.session_state.get("_loaded_stl_name")
+                        if st.session_state.get("_loaded_stl_case") == case_name
+                        else None
+                    ) or "original.stl"
             if uploaded_stl is not None:
                 st.success(f"読み込み完了: {uploaded_stl.name} ({uploaded_stl.size / 1024:.1f} KB)")
+            elif effective_stl_bytes is not None:
+                st.info(f"ケース保存済みの元STLを使用中: {effective_stl_name} ({len(effective_stl_bytes) / 1024:.1f} KB)")
             else:
                 st.warning("Step 1 を実行する前に STL ファイルをアップロードしてください。")
 
@@ -432,41 +699,65 @@ with tab_mesh:
                 ["直方体 (Box)", "円柱 (O-grid / 5ブロック)"],
                 horizontal=True,
                 help="ロケットや飛翔体など軸対称に近い形状では「円柱 (O-grid)」を選ぶとセル数を約30〜40%削減できます。",
+                key="cfg_domain_shape_label",
             )
             domain_shape_code = "ogrid" if "O-grid" in domain_shape_label else "box"
             half_model = st.checkbox(
                 "半周メッシュにする（Z=0 対称カット・セル数と負荷を約50%削減）",
-                value=True,
                 help="左右対称機体（横滑り角 β=0°）の場合、Z>=0 の半周のみ解析し対称境界(symmetryPlane)と基準面積Arefの1/2補正を自動適用します。",
+                key="cfg_half_model",
+            )
+            if "stl_roll_deg" not in st.session_state:
+                st.session_state["stl_roll_deg"] = 0.0
+            st.markdown("**機体ロール角（X軸まわり・フィン回避用）**")
+            _rc1, _rc2, _rc3 = st.columns(3)
+            if _rc1.button("0° (+)", use_container_width=True, key="btn_roll_0"):
+                st.session_state["stl_roll_deg"] = 0.0
+            if _rc2.button("45° (×)", use_container_width=True, key="btn_roll_45"):
+                st.session_state["stl_roll_deg"] = 45.0
+            if _rc3.button("90°", use_container_width=True, key="btn_roll_90"):
+                st.session_state["stl_roll_deg"] = 90.0
+            stl_roll_deg = st.number_input(
+                "ロール回転角 [°]（ノーズ向き調整後に原点 X 軸まわりへ適用）",
+                min_value=-180.0,
+                max_value=180.0,
+                step=5.0,
+                format="%.1f",
+                key="stl_roll_deg",
+                help="半周メッシュで Z=0 対称面にフィンが重なる場合は 45.0°（×配置）にします。機体軸が Y=0, Z=0 上なら Aref / lRef / CofR の変更は不要です。",
+            )
+            show_sym_plane = st.checkbox(
+                "プレビューに Z=0 対称面を表示",
+                key="show_sym_plane",
             )
 
-            domain_scale = st.slider("計算領域の倍率 (物体全長 L 基準)", min_value=5, max_value=30, value=15)
+            domain_scale = st.slider("計算領域の倍率 (物体全長 L 基準)", min_value=5, max_value=30, key="cfg_domain_scale")
             base_cell_size = st.number_input(
-                "基本セルサイズ dx [m]", min_value=0.001, value=0.100, step=0.010, format="%.3f"
+                "基本セルサイズ dx [m]", min_value=0.001, step=0.010, format="%.3f", key="cfg_base_cell_size"
             )
             c_s1, c_s2 = st.columns(2)
             with c_s1:
-                surf_min_level = st.slider("表面細分化 (Min)", 1, 6, 2)
+                surf_min_level = st.slider("表面細分化 (Min)", min_value=1, max_value=6, key="cfg_surf_min_level")
             with c_s2:
-                surf_max_level = st.slider("表面細分化 (Max)", 1, 7, 4)
+                surf_max_level = st.slider("表面細分化 (Max)", min_value=1, max_value=7, key="cfg_surf_max_level")
 
             with st.expander("詳細メッシュ設定（境界層・後流細分化）", expanded=False):
-                n_layers = st.number_input("境界層数 (nSurfaceLayers)", min_value=0, max_value=20, value=3)
-                expansion_ratio = st.number_input("境界層膨張率", min_value=1.05, max_value=1.50, value=1.20, step=0.05)
-                wake_level = st.slider("後流(Wake)細分化レベル", 0, 5, 2)
+                n_layers = st.number_input("境界層数 (nSurfaceLayers)", min_value=0, max_value=20, key="cfg_n_layers")
+                expansion_ratio = st.number_input("境界層膨張率", min_value=1.05, max_value=1.50, step=0.05, key="cfg_expansion_ratio")
+                wake_level = st.slider("後流(Wake)細分化レベル", min_value=0, max_value=5, key="cfg_wake_level")
                 use_polyhedral = st.checkbox(
                     "ポリヘドラルメッシュに変換する (polyDualMesh)",
-                    value=False,
                     help="snappyHexMesh後の格子を多面体メッシュへ双対変換し、斜め衝撃波での数値拡散を抑えます（※有効時は境界層数を0にしてください）。",
+                    key="cfg_use_polyhedral",
                 )
                 enable_amr = st.checkbox(
                     "衝撃波AMRを有効にする (dynamicRefineFvMesh)",
-                    value=False,
                     help="計算中に圧力勾配(|∇p|)が大きい衝撃波・膨張波付近のセルだけを自動で最大2段階細分化します。",
+                    key="cfg_enable_amr",
                 )
 
         # --- メッシュ生成前の 3D 領域＆STL プレビュー ---
-        if uploaded_stl is not None:
+        if effective_stl_bytes is not None:
             st.divider()
             p_head1, p_head2 = st.columns([3, 1])
             with p_head1:
@@ -480,13 +771,15 @@ with tab_mesh:
                 )
 
             fig_prev, dims_m, grid_summary = build_domain_stl_preview(
-                stl_bytes=uploaded_stl.getvalue(),
+                stl_bytes=effective_stl_bytes,
                 is_mm=stl_unit.startswith("mm"),
                 stl_rotation=rot_map[stl_rot_label],
                 domain_shape=domain_shape_code,
                 domain_scale=float(domain_scale),
                 base_dx=float(base_cell_size),
                 show_full_domain=(view_mode == "計算領域全体"),
+                roll_deg=float(stl_roll_deg),
+                show_symmetry_plane=bool(show_sym_plane),
             )
             st.caption(
                 f"**変換後寸法 (X × Y × Z):** `{dims_m[0]:.4f} m × {dims_m[1]:.4f} m × {dims_m[2]:.4f} m` ｜ **{grid_summary}**"
@@ -498,10 +791,10 @@ with tab_physics:
     col_p1, col_p2 = st.columns(2)
     with col_p1:
         st.subheader("一様流・境界条件")
-        mach = st.number_input("マッハ数 (Mach)", min_value=0.1, max_value=10.0, value=1.8, step=0.1)
-        aoa_deg = st.number_input("迎角 AoA [deg]", min_value=-30.0, max_value=30.0, value=5.0, step=0.5)
-        pressure = st.number_input("静圧 p [Pa]", min_value=100.0, value=100000.0, step=1000.0)
-        temperature = st.number_input("静温 T [K]", min_value=50.0, value=300.0, step=10.0)
+        mach = st.number_input("マッハ数 (Mach)", min_value=0.1, max_value=10.0, step=0.1, key="cfg_mach")
+        aoa_deg = st.number_input("迎角 AoA [deg]", min_value=-30.0, max_value=30.0, step=0.5, key="cfg_aoa_deg")
+        pressure = st.number_input("静圧 p [Pa]", min_value=100.0, step=1000.0, key="cfg_pressure")
+        temperature = st.number_input("静温 T [K]", min_value=50.0, step=10.0, key="cfg_temperature")
 
         gamma = 1.4
         R = 287.05
@@ -515,19 +808,20 @@ with tab_physics:
 
     with col_p2:
         st.subheader("ソルバー・並列実行設定")
-        end_time = st.number_input("最大ステップ数 (endTime)", min_value=10, max_value=100000, value=500, step=100)
+        end_time = st.number_input("最大ステップ数 (endTime)", min_value=10, max_value=100000, step=100, key="cfg_end_time")
 
         max_cpus = os.cpu_count() or 8
-        default_cpus = min(4, max(1, max_cpus // 2))
         n_procs = st.number_input(
             f"並列コア数 (MPI / 検出論理コア数: {max_cpus})",
             min_value=1,
             max_value=max_cpus,
-            value=default_cpus if (is_3d_stl or is_onera) else 1,
             step=1,
             disabled=not (is_3d_stl or is_onera),
             help="2以上に設定すると decomposePar + mpirun で並列計算を実行します（3D STLモード有効）。",
+            key="cfg_n_procs",
         )
+        if not (is_3d_stl or is_onera):
+            n_procs = 1
 
 # --- タブ3：計算モニタ・結果可視化 ---
 with tab_monitor:
@@ -569,7 +863,7 @@ with tab_monitor:
 
             df_coeff = load_latest_force_coeffs(sim_dir)
             if df_coeff is not None and not df_coeff.empty:
-                target_cols = [c for c in ["Cd", "Cl", "CmPitch"] if c in df_coeff.columns]
+                target_cols = [c for c in ["Cd", "Cl", "CmPitch", "CmRoll"] if c in df_coeff.columns]
                 if target_cols:
                     chart_coeff_area.line_chart(df_coeff[target_cols])
                     latest = df_coeff.iloc[-1]
@@ -591,6 +885,42 @@ with tab_monitor:
 # ==========================================
 # 実行ハンドラ（メッシュ単体生成 & 解析実行）
 # ==========================================
+def _persist_current_case_config(save_stl: bool = True, notify: bool = False) -> None:
+    _cn = case_name.strip()
+    if not _cn:
+        if notify:
+            sidebar_cfg_notice_area.warning("出力フォルダ名を入力してください。")
+        return
+    _cur_shadow = st.session_state.setdefault("_cfg_shadow", {})
+    _widgets = {}
+    for _k, _def, _kind, _rule in _CFG_SPEC:
+        if _k in st.session_state:
+            _cur_shadow[_k] = _coerce_cfg_value(st.session_state[_k], _def, _kind, _rule)
+        _widgets[_k] = _cur_shadow.get(_k, _def)
+    _payload = {"widgets": _widgets}
+    _eff_bytes = globals().get("effective_stl_bytes")
+    _eff_name = globals().get("effective_stl_name")
+    _is_new = bool(globals().get("_stl_is_new_upload", False))
+    if _eff_name:
+        _payload["stl_filename"] = _eff_name
+    _target_dir = Path(f"./{_cn}")
+    case_config.save_case_config(_target_dir, _payload)
+    _stl_saved = False
+    if save_stl and _eff_bytes is not None:
+        if _is_new or not (_target_dir / case_config.SOURCE_STL_REL).exists():
+            case_config.save_source_stl(_target_dir, _eff_bytes)
+            st.session_state["_loaded_stl_case"] = _cn
+            st.session_state["_loaded_stl_bytes"] = _eff_bytes
+            st.session_state["_loaded_stl_name"] = _eff_name or "original.stl"
+            _stl_saved = True
+    if notify:
+        _note = "（元STLも保存）" if _stl_saved else ""
+        sidebar_cfg_notice_area.success(f"`{_cn}/case_config.json` に保存しました{_note}")
+
+
+if _do_save_cfg:
+    _persist_current_case_config(save_stl=True, notify=True)
+
 resource_guard.render_resource_safety_panel(Path(f"./{case_name}/simulation"), int(n_procs))
 common_params = {
     "UX": f"{ux:.4f}",
@@ -648,6 +978,7 @@ if mesh_btn and is_onera:
         log_buffer.append(line)
         log_area.code("\n".join(log_buffer[-500:]), language="text")
     try:
+        _persist_current_case_config(save_stl=False)
         execute_workflow(
             template_dir="./hisa_3d_tutorials/oneraM6",
             work_dir=f"./{case_name}",
@@ -706,14 +1037,16 @@ if mesh_btn and is_3d_stl:
 
         status_area.info(f"3Dメッシュを生成中です ({n_procs} コア並列)... (`./{case_name}`)")
         try:
+            _persist_current_case_config(save_stl=True)
             stl_cfg = {
-                "stl_bytes": uploaded_stl.getvalue(),
+                "stl_bytes": effective_stl_bytes,
                 "is_mm": stl_unit.startswith("mm"),
                 "domain_shape": domain_shape_code,
                 "half_model": half_model,
                 "domain_scale": float(domain_scale),
                 "base_dx": float(base_cell_size),
                 "stl_rotation": rot_map[stl_rot_label],
+                "roll_deg": float(stl_roll_deg),
             }
             execute_workflow(
                 template_dir="./template_stl_3d",
@@ -735,6 +1068,7 @@ if mesh_btn and is_3d_stl:
 if bg_run_btn:
     tpl_dir = "./hisa_3d_tutorials/oneraM6" if is_onera else ("./template_stl_3d" if is_3d_stl else "./template_case")
     try:
+        _persist_current_case_config(save_stl=True)
         execute_workflow(
             template_dir=tpl_dir,
             work_dir=f"./{case_name}",
@@ -802,6 +1136,16 @@ if run_btn:
                 df_res = parse_hisa_residuals(log_buffer)
                 if not df_res.empty:
                     chart_res_area.line_chart(df_res.apply(lambda s: np.log10(s)))
+                try:
+                    _live_sim_dir = Path(f"./{case_name}") / "simulation"
+                    df_coeff_live = load_latest_force_coeffs(_live_sim_dir)
+                    if df_coeff_live is not None and not df_coeff_live.empty:
+                        live_cols = [c for c in ["Cd", "Cl", "CmPitch", "CmRoll"] if c in df_coeff_live.columns]
+                        if live_cols:
+                            chart_coeff_area.line_chart(df_coeff_live[live_cols])
+                except Exception:
+                    # 書き込み途中の競合やファイル未生成でも計算監視を止めない
+                    pass
         elif "reconstructPar" in s:
             side_bar.progress(0.99, text="並列結果を結合中 (99%)...")
             mon_bar.progress(0.99, text="並列結果を結合中 (99%)...")
@@ -816,6 +1160,7 @@ if run_btn:
             tpl_dir = "./template_stl_3d"
         else:
             tpl_dir = "./template_case"
+        _persist_current_case_config(save_stl=True)
         execute_workflow(
             template_dir=tpl_dir,
             work_dir=f"./{case_name}",
@@ -824,6 +1169,7 @@ if run_btn:
             script_name="./runSim",
             reuse_existing_dir=(is_3d_stl or is_onera),
             stl_config=None,
+            aero_ref_config=aero_ref_cfg,
         )
         side_bar.progress(1.0, text="解析完了 (100%)")
         mon_bar.progress(1.0, text="解析完了 (100%)")

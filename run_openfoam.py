@@ -367,6 +367,7 @@ def analyze_and_prepare_stl(
     base_dx: float,
     stl_rotation: str = "none",
     half_model: bool = False,
+    roll_deg: float = 0.0,
 ) -> dict:
     """STLを保存・単位変換し、Box または O-grid の blockMeshDict と snappyHexMesh パラメータを生成する"""
     dest_stl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -398,6 +399,10 @@ def analyze_and_prepare_stl(
     elif stl_rotation == "neg_y_to_neg_x":
         # -Y向きのノーズを -X向きへ倒す (Z軸回り -90°)
         m.rotate([0.0, 0.0, 1.0], math.radians(-90.0))
+        modified = True
+    if abs(roll_deg) > 1e-6:
+        # ノーズ向き調整後の機体軸(X軸)まわりにロール回転 (×配置=45°)
+        m.rotate([1.0, 0.0, 0.0], math.radians(roll_deg))
         modified = True
 
     if modified:
@@ -610,60 +615,240 @@ def run_shell_script(work_dir: Path, script_name: str, log_callback=None, detach
 
 
 
-def update_force_coeffs_in_casedir(work_dir: Path, params: dict, stl_bbox_m=None, stl_min_m=None, ref_mode="frontal", custom_aref=None, custom_lref=None, log_callback=None):
-    import json, math, struct
+MESH_SYSTEM_FILES = {
+    "blockMeshDict",
+    "snappyHexMeshDict",
+    "surfaceFeatureExtractDict",
+    "meshQualityDict",
+}
+
+
+def _strip_foam_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def _parse_polymesh_boundary(boundary_path: Path) -> list[tuple[str, str]]:
+    if not boundary_path.exists():
+        return []
+    txt = _strip_foam_comments(boundary_path.read_text(encoding="utf-8", errors="ignore"))
+    m = re.search(r"(?m)^\s*\d+\s*\(", txt)
+    if not m:
+        return []
+    i, n = m.end(), len(txt)
+    patches = []
+    while i < n:
+        while i < n and txt[i].isspace():
+            i += 1
+        if i >= n or txt[i] == ")":
+            break
+        m_name = re.match(r'("([^"]+)"|[^\s{};()]+)\s*\{', txt[i:])
+        if not m_name:
+            break
+        pname = m_name.group(2) if m_name.group(2) is not None else m_name.group(1)
+        j = i + m_name.end()
+        depth = 1
+        while j < n and depth > 0:
+            if txt[j] == "{":
+                depth += 1
+            elif txt[j] == "}":
+                depth -= 1
+            j += 1
+        body = txt[i + m_name.end() : j - 1]
+        m_type = re.search(r"\btype\s+([^\s;]+)\s*;", body)
+        patches.append((pname, m_type.group(1) if m_type else ""))
+        i = j
+    return patches
+
+
+def _find_boundary_field_span(text: str) -> tuple[int, int] | None:
+    m = re.search(r"(?m)^\s*boundaryField\b\s*\{", text)
+    if not m:
+        return None
+    i, n = m.end(), len(text)
+    depth, in_block, in_line = 1, False, False
+    while i < n and depth > 0:
+        ch, nxt = text[i], text[i : i + 2]
+        if in_block:
+            if nxt == "*/":
+                in_block, i = False, i + 2
+                continue
+        elif in_line:
+            if ch == "\n":
+                in_line = False
+        else:
+            if nxt == "/*":
+                in_block, i = True, i + 2
+                continue
+            if nxt == "//":
+                in_line, i = True, i + 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return (m.end(), i)
+        i += 1
+    return None
+
+
+def _parse_boundary_field_entries(body: str) -> dict[str, str]:
+    txt = _strip_foam_comments(body)
+    i, n, entries = 0, len(txt), {}
+    while i < n:
+        while i < n and txt[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if txt[i] == "#":
+            nl = txt.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        m = re.match(r'("([^"]+)"|[^\s{};()]+)\s*\{', txt[i:])
+        if not m:
+            break
+        key = m.group(2) if m.group(2) is not None else m.group(1)
+        j, depth = i + m.end(), 1
+        while j < n and depth > 0:
+            if txt[j] == "{":
+                depth += 1
+            elif txt[j] == "}":
+                depth -= 1
+            j += 1
+        inner = txt[i + m.end() : j - 1]
+        m_type = re.search(r"\btype\s+([^\s;]+)\s*;", inner)
+        entries[key] = m_type.group(1) if m_type else ""
+        i = j
+    return entries
+
+
+def _is_half_model_mesh(sim_dir: Path) -> bool:
+    patches = _parse_polymesh_boundary(sim_dir / "constant/polyMesh/boundary")
+    if patches:
+        return any(pt in {"symmetryPlane", "symmetry"} for _, pt in patches)
+    bmesh = sim_dir / "system/blockMeshDict"
+    if bmesh.exists():
+        return bool(re.search(r"\bsymPlane\b", _strip_foam_comments(bmesh.read_text(encoding="utf-8", errors="ignore"))))
+    return False
+
+
+def _read_stl_bounds(sim_dir: Path):
+    import struct
+    tri_dir = sim_dir / "constant/triSurface"
+    if not tri_dir.exists():
+        return None, None
+    preferred = tri_dir / "target.stl"
+    stls = [preferred] if preferred.exists() else sorted(tri_dir.glob("*.stl"))
+    if not stls:
+        return None, None
+    raw = stls[0].read_bytes()
+    xs, ys, zs = [], [], []
+    if len(raw) >= 84 and 84 + struct.unpack("<I", raw[80:84])[0] * 50 == len(raw):
+        for i in range(struct.unpack("<I", raw[80:84])[0]):
+            v = struct.unpack("<12fH", raw[84 + i * 50 : 134 + i * 50])
+            xs.extend((v[3], v[6], v[9]))
+            ys.extend((v[4], v[7], v[10]))
+            zs.extend((v[5], v[8], v[11]))
+    else:
+        for ln in raw.decode("utf-8", "ignore").splitlines():
+            s = ln.strip()
+            if s.startswith("vertex "):
+                p = s.split()
+                if len(p) >= 4:
+                    xs.append(float(p[1]))
+                    ys.append(float(p[2]))
+                    zs.append(float(p[3]))
+    if not xs:
+        return None, None
+    min_m = (min(xs), min(ys), min(zs))
+    return min_m, (max(xs) - min_m[0], max(ys) - min_m[1], max(zs) - min_m[2])
+
+
+def _read_freestream_u(sim_dir: Path, params: dict) -> tuple[float, float, float]:
+    fsc = sim_dir / "0.org/include/freestreamConditions"
+    if fsc.exists():
+        txt = _strip_foam_comments(fsc.read_text(encoding="utf-8", errors="ignore"))
+        m = re.search(r"\bU\s+\(\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s*\)\s*;", txt)
+        if m:
+            return float(m.group(1)), float(m.group(2)), float(m.group(3))
+    return float(params.get("UX", 100.0)), float(params.get("UY", 0.0)), float(params.get("UZ", 0.0))
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def update_force_coeffs_in_casedir(
+    work_dir: Path, params: dict, stl_bbox_m=None, stl_min_m=None,
+    ref_mode="frontal", custom_aref=None, custom_lref=None,
+    custom_cofr=None, aref_is_full=True, log_callback=None,
+):
+    import json, math
+    sim_dir = work_dir / "simulation"
     ref_file = work_dir / ".stl_aero_ref.json"
-    if stl_bbox_m is not None:
-        ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m or (0,0,0))}), encoding="utf-8")
+    real_min, real_bbox = _read_stl_bounds(sim_dir)
+    if real_min is not None and real_bbox is not None:
+        stl_min_m, stl_bbox_m = real_min, real_bbox
+        ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m)}), encoding="utf-8")
+    elif stl_bbox_m is not None and stl_min_m is not None:
+        ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m)}), encoding="utf-8")
     elif ref_file.exists():
         d = json.loads(ref_file.read_text(encoding="utf-8"))
-        stl_bbox_m, stl_min_m = tuple(d["bbox_m"]), tuple(d.get("min_m", [0,0,0]))
-    else:
-        stls = list((work_dir / "simulation/constant/triSurface").glob("*.stl"))
-        if stls:
-            raw = stls[0].read_bytes()
-            xs, ys, zs = [], [], []
-            if len(raw) >= 84 and 84 + struct.unpack("<I", raw[80:84])[0] * 50 == len(raw):
-                n = struct.unpack("<I", raw[80:84])[0]
-                for i in range(n):
-                    v = struct.unpack("<12fH", raw[84+i*50:134+i*50])
-                    xs.extend((v[3],v[6],v[9])); ys.extend((v[4],v[7],v[10])); zs.extend((v[5],v[8],v[11]))
-            else:
-                for ln in raw.decode("utf-8", "ignore").splitlines():
-                    if ln.strip().startswith("vertex "):
-                        p = ln.split()
-                        if len(p) >= 4: xs.append(float(p[1])); ys.append(float(p[2])); zs.append(float(p[3]))
-            if xs:
-                stl_min_m = (min(xs), min(ys), min(zs))
-                stl_bbox_m = (max(xs)-stl_min_m[0], max(ys)-stl_min_m[1], max(zs)-stl_min_m[2])
-                ref_file.write_text(json.dumps({"bbox_m": list(stl_bbox_m), "min_m": list(stl_min_m)}), encoding="utf-8")
-
-    cdict = work_dir / "simulation/system/controlDict"
-    if not cdict.exists(): return
+        stl_bbox_m = tuple(d["bbox_m"])
+        stl_min_m = tuple(d["min_m"]) if "min_m" in d else None
+    cdict = sim_dir / "system/controlDict"
+    if not cdict.exists():
+        return
+    txt = cdict.read_text(encoding="utf-8")
     rho_inf = float(params.get("PRESSURE", 101325.0)) / (287.058 * max(1.0, float(params.get("TEMPERATURE", 300.0))))
-    mag_u = math.hypot(float(params.get("UX", 100.0)), float(params.get("UY", 0.0)))
+    ux, uy, uz = _read_freestream_u(sim_dir, params)
+    mag_u = math.sqrt(ux * ux + uy * uy + uz * uz)
+    drag_dir = (ux / mag_u, uy / mag_u, uz / mag_u) if mag_u >= 1e-12 else (1.0, 0.0, 0.0)
+    m_pa = re.search(r"(?m)^\s*pitchAxis\s+\(\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s*\)\s*;", txt)
+    pa = tuple(float(m_pa.group(k)) for k in (1, 2, 3)) if m_pa else (0.0, 0.0, 1.0)
+    lift_raw = _cross(pa, drag_dir) if abs(pa[2]) >= abs(pa[1]) else _cross(drag_dir, pa)
+    lift_norm = math.sqrt(sum(v * v for v in lift_raw))
+    lift_dir = tuple(v / lift_norm for v in lift_raw) if lift_norm > 1e-9 else (0.0, 1.0, 0.0)
+    is_half = _is_half_model_mesh(sim_dir)
     l_ref = custom_lref if (custom_lref and custom_lref > 0) else (max(1e-6, stl_bbox_m[0]) if stl_bbox_m else 1.0)
-    if custom_aref and custom_aref > 0: a_ref = custom_aref
+    if custom_aref and custom_aref > 0:
+        a_ref_full = float(custom_aref) if aref_is_full else float(custom_aref) * (2.0 if is_half else 1.0)
+        a_ref = (a_ref_full * 0.5) if (is_half and aref_is_full) else float(custom_aref)
     elif stl_bbox_m:
         dx, dy, dz = stl_bbox_m
-        a_ref = max(1e-8, dx * dz) if ref_mode == "planform" else max(1e-8, math.pi * (0.5 * max(dy, dz)) ** 2)
-    else: a_ref = 1.0
-    txt = cdict.read_text(encoding="utf-8")
-    if (cdict.parent / "blockMeshDict").exists() and "symPlane" in (cdict.parent / "blockMeshDict").read_text(encoding="utf-8", errors="ignore"):
-        if not (custom_aref and custom_aref > 0):
-            a_ref *= 0.5
+        a_ref_full = max(1e-8, dx * dz) if ref_mode == "planform" else max(1e-8, math.pi * (0.5 * max(dy, dz)) ** 2)
+        a_ref = a_ref_full * 0.5 if is_half else a_ref_full
+    else:
+        a_ref_full, a_ref = 1.0, (0.5 if is_half else 1.0)
+    if custom_cofr is not None:
+        cofr = tuple(float(v) for v in custom_cofr)
+    elif stl_bbox_m is not None and stl_min_m is not None:
+        cz = stl_min_m[2] if (is_half and stl_min_m[2] >= -1e-6) else (stl_min_m[2] + 0.5 * stl_bbox_m[2])
+        cofr = (stl_min_m[0] + 0.5 * stl_bbox_m[0], stl_min_m[1] + 0.5 * stl_bbox_m[1], cz)
+    else:
+        cofr = None
     for k, v in [("rhoInf", rho_inf), ("magUInf", mag_u), ("lRef", l_ref), ("Aref", a_ref)]:
-        txt = re.sub(rf"({k}\s+)[0-9.eE+-]+;", f"\\g<1>{v:.6g};", txt)
-    if stl_bbox_m and stl_min_m:
-        c = [stl_min_m[i] + 0.5 * stl_bbox_m[i] for i in range(3)]
-        txt = re.sub(r"(CofR\s+)\([^)]+\);", f"\\g<1>({c[0]:.6g} {c[1]:.6g} {c[2]:.6g});", txt)
+        txt = re.sub(rf"(?m)^(\s*{k}\s+)[0-9.eE+-]+;", f"\\g<1>{v:.6g};", txt, count=1)
+    for k, vec in [("dragDir", drag_dir), ("liftDir", lift_dir)]:
+        txt = re.sub(rf"(?m)^(\s*{k}\s+)\([^)]+\);", f"\\g<1>({vec[0]:.6g} {vec[1]:.6g} {vec[2]:.6g});", txt, count=1)
+    if cofr is not None:
+        txt = re.sub(r"(?m)^(\s*CofR\s+)\([^)]+\);", f"\\g<1>({cofr[0]:.6g} {cofr[1]:.6g} {cofr[2]:.6g});", txt, count=1)
     cdict.write_text(txt, encoding="utf-8")
     if log_callback:
-        log_callback(f"[空力基準値] rhoInf={rho_inf:.4f} kg/m3 | U={mag_u:.2f} m/s | lRef={l_ref:.4f} m | Aref={a_ref:.6f} m2")
+        cofr_str = f"({cofr[0]:.4g}, {cofr[1]:.4g}, {cofr[2]:.4g})" if cofr is not None else "unchanged"
+        log_callback(f"[空力基準値] half={is_half} | rhoInf={rho_inf:.4f} kg/m3 | U={mag_u:.2f} m/s | lRef={l_ref:.4f} m | Aref(solver)={a_ref:.6f} m2 (full={a_ref_full:.6f}) | CofR={cofr_str} | dragDir=({drag_dir[0]:.4f},{drag_dir[1]:.4f},{drag_dir[2]:.4f})")
 
 
-def inject_symplane_boundary_conditions(sim_dir: Path):
-    """半周メッシュ用に対称面境界 symPlane { type symmetryPlane; } を 0.org / 0 へ追記する"""
+def inject_symplane_boundary_conditions(sim_dir: Path, force_symplane: bool = False):
+    """polyMesh/boundary（またはblockMeshDict）を正本として対称面境界を 0.org / 0 へ追記する"""
+    patches = _parse_polymesh_boundary(sim_dir / "constant/polyMesh/boundary")
+    sym_patches = [(n, t) for n, t in patches if t in {"symmetryPlane", "symmetry"}]
+    if not sym_patches and (force_symplane or _is_half_model_mesh(sim_dir)):
+        sym_patches = [("symPlane", "symmetryPlane")]
+    if not sym_patches:
+        return
     for folder_name in ["0.org", "0"]:
         bdir = sim_dir / folder_name
         if not bdir.exists():
@@ -672,14 +857,68 @@ def inject_symplane_boundary_conditions(sim_dir: Path):
             if not fpath.is_file():
                 continue
             txt = fpath.read_text(encoding="utf-8", errors="ignore")
-            if "boundaryField" in txt and "symPlane" not in txt:
-                txt = re.sub(
-                    r"(boundaryField\s*\{)",
-                    r"\1\n    symPlane\n    {\n        type            symmetryPlane;\n    }",
-                    txt,
-                    count=1,
-                )
+            span = _find_boundary_field_span(txt)
+            if span is None:
+                continue
+            entries = _parse_boundary_field_entries(txt[span[0] : span[1]])
+            inserts = [
+                f"\n    {pname}\n    {{\n        type            {ptype};\n    }}\n"
+                for pname, ptype in sym_patches
+                if pname not in entries
+            ]
+            if inserts:
+                txt = txt[: span[1]] + "".join(inserts) + txt[span[1] :]
                 fpath.write_text(txt, encoding="utf-8")
+
+
+def validate_case_before_run(sim_dir: Path):
+    """decomposePar 前にパッチ整合と dragDir/U 整合を検査する"""
+    import math
+    patches = [(n, t) for n, t in _parse_polymesh_boundary(sim_dir / "constant/polyMesh/boundary") if not n.startswith("processor")]
+    if not patches:
+        return
+    errors = []
+    for folder_name in ["0.org", "0"]:
+        bdir = sim_dir / folder_name
+        if not bdir.exists():
+            continue
+        for fpath in sorted(bdir.iterdir()):
+            if not fpath.is_file():
+                continue
+            span = _find_boundary_field_span(txt := fpath.read_text(encoding="utf-8", errors="ignore"))
+            if span is None:
+                continue
+            entries = _parse_boundary_field_entries(txt[span[0] : span[1]])
+            for pname, ptype in patches:
+                if pname in entries:
+                    if ptype in {"symmetryPlane", "symmetry"} and entries[pname] != ptype:
+                        errors.append(f"{folder_name}/{fpath.name}: {pname} type不一致 ({entries[pname]} != {ptype})")
+                    continue
+                matched = False
+                for k in entries:
+                    if any(ch in k for ch in ".*+?[]()|"):
+                        try:
+                            if re.fullmatch(k, pname):
+                                matched = True
+                                break
+                        except re.error:
+                            continue
+                if not matched:
+                    errors.append(f"{folder_name}/{fpath.name}: boundaryField に '{pname}' ({ptype}) がありません")
+    cdict = sim_dir / "system/controlDict"
+    if cdict.exists():
+        ctxt = _strip_foam_comments(cdict.read_text(encoding="utf-8", errors="ignore"))
+        m_dd = re.search(r"\bdragDir\s+\(\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)\s*\)\s*;", ctxt)
+        ux, uy, uz = _read_freestream_u(sim_dir, {})
+        mag_u = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if m_dd and mag_u > 1e-12:
+            dd = (float(m_dd.group(1)), float(m_dd.group(2)), float(m_dd.group(3)))
+            dmag = math.sqrt(sum(v * v for v in dd))
+            if dmag > 1e-12 and (dd[0] * ux + dd[1] * uy + dd[2] * uz) / (dmag * mag_u) < 0.9999:
+                errors.append(f"controlDict の dragDir {dd} が主流 U ({ux:.4g}, {uy:.4g}, {uz:.4g}) とズレています")
+    if errors:
+        raise ValueError("事前整合チェックで不整合を検出しました:\n" + "\n".join(f"- {e}" for e in errors))
+
 
 
 def configure_shock_amr(sim_dir: Path, enable_amr: bool, max_refinement: int = 2, max_cells: int = 4500000):
@@ -775,13 +1014,22 @@ def execute_workflow(
             shutil.rmtree(dst)
         shutil.copytree(src, dst)
     else:
-        for sub in ["system", "0.org"]:
-            src_sub = src / "simulation" / sub
-            dst_sub = dst / "simulation" / sub
-            if src_sub.exists():
-                if dst_sub.exists():
-                    shutil.rmtree(dst_sub)
-                shutil.copytree(src_sub, dst_sub)
+        src_sys, dst_sys = src / "simulation/system", dst / "simulation/system"
+        if src_sys.exists():
+            dst_sys.mkdir(parents=True, exist_ok=True)
+            for item in src_sys.iterdir():
+                if item.name in MESH_SYSTEM_FILES and (dst_sys / item.name).exists():
+                    continue
+                target = dst_sys / item.name
+                if item.is_dir():
+                    if target.exists(): shutil.rmtree(target)
+                    shutil.copytree(item, target)
+                else:
+                    shutil.copy2(item, target)
+        src_0org, dst_0org = src / "simulation/0.org", dst / "simulation/0.org"
+        if src_0org.exists():
+            if dst_0org.exists(): shutil.rmtree(dst_0org)
+            shutil.copytree(src_0org, dst_0org)
 
     merged_params = dict(params)
     stl_summary = None
@@ -799,6 +1047,7 @@ def execute_workflow(
             base_dx=stl_config["base_dx"],
             stl_rotation=stl_config.get("stl_rotation", "none"),
             half_model=bool(stl_config.get("half_model", False)),
+            roll_deg=float(stl_config.get("roll_deg", 0.0)),
         )
         if stl_config.get("half_model", False):
             inject_symplane_boundary_conditions(dst / "simulation")
@@ -819,7 +1068,20 @@ def execute_workflow(
             ctxt = re.sub(r"(endTime\s+)[0-9.eE+-]+;", f"\\g<1>{merged_params['END_TIME']};", ctxt)
             cdict.write_text(ctxt, encoding="utf-8")
     rc = aero_ref_config or {}
-    update_force_coeffs_in_casedir(dst, merged_params, stl_summary.get("bbox_m") if stl_summary else None, stl_summary.get("min_m") if stl_summary else None, rc.get("ref_mode", "frontal"), rc.get("custom_aref"), rc.get("custom_lref"), log_callback)
+    inject_symplane_boundary_conditions(dst / "simulation", force_symplane=bool(stl_config and stl_config.get("half_model", False)))
+    update_force_coeffs_in_casedir(
+        dst, merged_params,
+        stl_summary.get("bbox_m") if stl_summary else None,
+        stl_summary.get("min_m") if stl_summary else None,
+        ref_mode=rc.get("ref_mode", "frontal"),
+        custom_aref=rc.get("custom_aref"),
+        custom_lref=rc.get("custom_lref"),
+        custom_cofr=rc.get("custom_cofr"),
+        aref_is_full=rc.get("aref_is_full", True),
+        log_callback=log_callback,
+    )
+    if "sim" in script_name.lower():
+        validate_case_before_run(dst / "simulation")
     try:
         run_shell_script(dst, script_name=script_name, log_callback=log_callback, detach=detach)
     finally:
