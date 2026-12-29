@@ -16,6 +16,7 @@ import streamlit as st
 from stl import mesh as stl_mesh
 from run_openfoam import execute_workflow, extract_total_cells
 import case_config
+import cogrid_mesh
 import i18n
 
 
@@ -222,7 +223,23 @@ def build_domain_stl_preview(
     )
 
     if show_full_domain:
-        if domain_shape == "ogrid":
+        if domain_shape == "cogrid":
+            obj_r = 0.5 * math.hypot(float(sizes[1]), float(sizes[2]))
+            cg = cogrid_mesh.compute_cogrid_params(xmin, xmax, float(min_c[0]), float(max_c[0]), char_len, obj_r, domain_scale, base_dx, nx)
+            est_cells = (cg["nx_dome"] + cg["nx_cyl"]) * (cg["nt"] * cg["nt"] + 4 * cg["nt"] * cg["nr"])
+            grid_info = i18n.t("cogrid_info", _ui_lang, cells=est_cells, rin=cg["r_in"], r=cg["r_max"])
+            th = np.linspace(0, 2 * np.pi, 65)
+            for idx, (xp, rp) in enumerate([(cg["xmin"], cg["r_in"]), (cg["x_mid"], cg["r_max"]), (xmax, cg["r_max"])]):
+                fig.add_trace(go.Scatter3d(x=np.full_like(th, xp), y=yc + rp * np.cos(th), z=zc + rp * np.sin(th), mode="lines", line=dict(color="#10b981", width=3), name=i18n.t("cogrid_outer", _ui_lang), showlegend=(idx == 0)))
+                cp = cg["c"]
+                sy, sz = [yc - cp, yc + cp, yc + cp, yc - cp, yc - cp], [zc - cp, zc - cp, zc + cp, zc + cp, zc - cp]
+                fig.add_trace(go.Scatter3d(x=[xp] * 5, y=sy, z=sz, mode="lines", line=dict(color="#f59e0b", width=2), name=i18n.t("cogrid_core", _ui_lang), showlegend=(idx == 0)))
+            ss = np.linspace(0, 1, 20)
+            xs_prof = np.concatenate([cg["xmin"] + (cg["x_mid"] - cg["xmin"]) * ss, [xmax]])
+            rs_prof = np.concatenate([cg["r_in"] + (cg["r_max"] - cg["r_in"]) * (2 * ss - ss * ss), [cg["r_max"]]])
+            for ang in [0, np.pi / 2, np.pi, 3 * np.pi / 2]:
+                fig.add_trace(go.Scatter3d(x=xs_prof, y=yc + rs_prof * math.cos(ang), z=zc + rs_prof * math.sin(ang), mode="lines", line=dict(color="#10b981", width=2, dash="dash"), showlegend=False))
+        elif domain_shape == "ogrid":
             obj_r = 0.5 * math.hypot(float(sizes[1]), float(sizes[2]))
             r_max = max(obj_r * 3.0, 0.4 * domain_scale * char_len)
             c = 0.35 * r_max
@@ -334,7 +351,7 @@ _CFG_SPEC = [
         "ノーズが +Y 向き (YアップCADで上向き作成)",
         "ノーズが -Y 向き (YアップCADで下向き作成)",
     ]),
-    ("cfg_domain_shape_label", "直方体 (Box)", "choice", ["直方体 (Box)", "円柱 (O-grid / 5ブロック)"]),
+    ("cfg_domain_shape_label", "直方体 (Box)", "choice", ["直方体 (Box)", "円柱 (O-grid / 5ブロック)", "円柱ドーム (C-O型 / 外周のみ)"]),
     ("cfg_half_model", True, "bool", None),
     ("stl_roll_deg", 0.0, "float", (-180.0, 180.0)),
     ("show_sym_plane", True, "bool", None),
@@ -707,13 +724,13 @@ with tab_mesh:
             st.subheader(i18n.t("sub_mesh_params", _ui_lang))
             domain_shape_label = st.radio(
                 i18n.t("domain_shape_label", _ui_lang),
-                ["直方体 (Box)", "円柱 (O-grid / 5ブロック)"],
+                ["直方体 (Box)", "円柱 (O-grid / 5ブロック)", "円柱ドーム (C-O型 / 外周のみ)"],
                 horizontal=True,
                 help=i18n.t("domain_shape_help", _ui_lang),
                 format_func=lambda _v: i18n.opt(_v, _ui_lang),
                 key="cfg_domain_shape_label",
             )
-            domain_shape_code = "ogrid" if "O-grid" in domain_shape_label else "box"
+            domain_shape_code = "cogrid" if "C-O" in domain_shape_label else ("ogrid" if "O-grid" in domain_shape_label else "box")
             half_model = st.checkbox(
                 i18n.t("half_model_label", _ui_lang),
                 help=i18n.t("half_model_help", _ui_lang),

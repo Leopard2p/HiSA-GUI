@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 import numpy as np
 from stl import mesh as stl_mesh
+import cogrid_mesh
 
 
 def replace_placeholders_in_dir(target_dir: Path, params: dict[str, str]):
@@ -421,7 +422,24 @@ def analyze_and_prepare_stl(
 
     nx = max(10, min(160, int(round((xmax - xmin) / base_dx))))
 
-    if domain_shape == "ogrid":
+    if domain_shape == "cogrid":
+        obj_r = 0.5 * math.hypot(float(sizes[1]), float(sizes[2]))
+        cg = cogrid_mesh.compute_cogrid_params(xmin, xmax, float(min_coords[0]), float(max_coords[0]), char_len, obj_r, domain_scale, base_dx, nx)
+        nx_tot = cg["nx_dome"] + cg["nx_cyl"]
+        if half_model:
+            bmesh_content = cogrid_mesh.generate_half_cogrid_blockmesh(cg["xmin"], cg["x_mid"], xmax, yc, zc, cg["r_in"], cg["r_max"], cg["nx_dome"], cg["nx_cyl"], cg["nt"], cg["nr"], radial_grading=cg["radial_grading"], axial_grading=cg["axial_grading"])
+            base_cells = nx_tot * ((cg["nt"] + 2 * cg["nr"]) * max(4, cg["nt"] // 2) + cg["nt"] * cg["nr"])
+            grid_desc = f"Half C-O Z>=zc (nx={cg['nx_dome']}+{cg['nx_cyl']}, nt={cg['nt']}, nr={cg['nr']}, Rin={cg['r_in']:.3f}->R={cg['r_max']:.3f}m)"
+            loc_z = zc + 0.1 * cg["r_in"]
+        else:
+            bmesh_content = cogrid_mesh.generate_cogrid_blockmesh(cg["xmin"], cg["x_mid"], xmax, yc, zc, cg["r_in"], cg["r_max"], cg["nx_dome"], cg["nx_cyl"], cg["nt"], cg["nr"], radial_grading=cg["radial_grading"], axial_grading=cg["axial_grading"])
+            base_cells = nx_tot * (cg["nt"] * cg["nt"] + 4 * cg["nt"] * cg["nr"])
+            grid_desc = f"C-O dome (nx={cg['nx_dome']}+{cg['nx_cyl']}, nt={cg['nt']}, nr={cg['nr']}, Rin={cg['r_in']:.3f}->R={cg['r_max']:.3f}m)"
+            loc_z = zc
+        blockmesh_dict_path.write_text(bmesh_content, encoding="utf-8")
+        loc_x = cg["xmin"] + 0.05 * (xmax - cg["xmin"])
+        loc_y = yc
+    elif domain_shape == "ogrid":
         # 円柱 (O-grid) 領域の計算
         obj_r = 0.5 * math.hypot(float(sizes[1]), float(sizes[2]))
         r_max = max(obj_r * 3.0, 0.4 * domain_scale * char_len)
@@ -1004,15 +1022,20 @@ def execute_workflow(
     """テンプレート複製・プレースホルダ置換・OpenFOAMスクリプト実行を統合管理する"""
     src = Path(template_dir).resolve()
     dst = Path(work_dir).resolve()
-    if require_new_dir and dst.exists() and any(dst.iterdir()):
+    _draft_names = {"case_config.json", ".case_config.json.tmp", "source_stl"}
+    _non_draft = [e for e in dst.iterdir() if e.name not in _draft_names] if dst.exists() else []
+    if require_new_dir and _non_draft:
         raise FileExistsError(
             f"出力フォルダ '{dst.name}' は既に存在します。過去データの誤参照を防ぐため、新しいケースフォルダ名を指定してください。"
         )
 
     if not reuse_existing_dir:
-        if dst.exists():
-            shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        if dst.exists() and not _non_draft:
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
     else:
         src_sys, dst_sys = src / "simulation/system", dst / "simulation/system"
         if src_sys.exists():

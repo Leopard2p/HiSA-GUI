@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-DEFAULT_LANG = "ja"
-LANG_CODES = ["ja", "en"]
+DEFAULT_LANG = "en"
+LANG_CODES = ["en", "ja"]
 OPT_EN: dict[str, str] = {
     "2D NACA翼型 (テンプレート)": "2D NACA Airfoil (Template)",
     "3D STL自動メッシュ": "3D STL Auto-Mesh",
@@ -19,6 +19,7 @@ OPT_EN: dict[str, str] = {
     "ノーズが -Y 向き (YアップCADで下向き作成)": "Nose faces -Y (Y-up CAD, inverted)",
     "直方体 (Box)": "Box",
     "円柱 (O-grid / 5ブロック)": "Cylindrical (O-grid / 5 blocks)",
+    "円柱ドーム (C-O型 / 外周のみ)": "Dome Cylinder (C-O outer shell)",
     "計算領域全体": "Full domain",
     "機体周辺拡大": "Zoom on body",
 }
@@ -46,6 +47,9 @@ STRINGS.update({
     "ogrid_info": ("O-grid 初期格子数: 約 {cells:,} cells (外周半径 R = {r:.3f} m)", "O-grid initial cells: ~{cells:,} (outer radius R = {r:.3f} m)"),
     "ogrid_outer": ("O-grid 外周", "O-grid outer boundary"),
     "ogrid_core": ("O-grid 中央コア", "O-grid inner core"),
+    "cogrid_info": ("C-O型 初期格子数: 約 {cells:,} cells (Rin={rin:.2f} -> R={r:.2f} m)", "C-O initial cells: ~{cells:,} (Rin={rin:.2f} -> R={r:.2f} m)"),
+    "cogrid_outer": ("C-O ドーム外周", "C-O dome outer boundary"),
+    "cogrid_core": ("C-O 中央コア", "C-O inner core"),
     "box_info": ("Box 初期格子数: 約 {cells:,} cells ({nx} x {ny} x {nz})", "Box initial cells: ~{cells:,} ({nx} x {ny} x {nz})"),
     "box_trace": ("Box 計算領域", "Box domain"),
     "stl_zoom_info": ("STL単体拡大表示中", "Zoomed view: STL only"),
@@ -113,7 +117,7 @@ STRINGS.update({
     "stl_missing": ("Step 1 を実行する前に STL ファイルをアップロードしてください。", "Upload an STL file before running Step 1."),
     "sub_mesh_params": ("背景格子 & snappyHexMesh パラメータ", "Background Grid & snappyHexMesh Parameters"),
     "domain_shape_label": ("計算領域の形状 (blockMesh)", "Domain shape (blockMesh)"),
-    "domain_shape_help": ("ロケットや飛翔体など軸対称に近い形状では「円柱 (O-grid)」を選ぶとセル数を約30〜40%削減できます。", "For axisymmetric bodies like rockets, Cylindrical (O-grid) cuts cell count by ~30-40%."),
+    "domain_shape_help": ("軸対称形状では「O-grid」で無駄セルを削減、「C-O型」は上流外周を放物面ドーム状に絞り弓形衝撃波に寄せます（内側コアは直交に近いまま保持）。", "O-grid trims corner cells for axisymmetric bodies; C-O adds an upstream parabolic dome while keeping the inner core clean for snappyHexMesh."),
     "half_model_label": ("半周メッシュにする（Z=0 対称カット・セル数と負荷を約50%削減）", "Half-model mesh (Z=0 symmetry cut, ~50% fewer cells)"),
 })
 STRINGS.update({
